@@ -34,8 +34,9 @@ if ($method === 'PUT') {
         $newPass = (string)($input['new_password'] ?? '');
         $confirm = (string)($input['confirm_password'] ?? '');
 
-        if ($current === '' || mb_strlen($newPass) < 6) {
-            json_response(['success' => false, 'message' => 'يرجى إدخال كلمة المرور الحالية وكلمة مرور جديدة لا تقل عن 6 أحرف.'], 422);
+        $passErr = validate_strong_password($newPass);
+        if ($current === '' || $passErr !== null) {
+            json_response(['success' => false, 'message' => $current === '' ? 'يرجى إدخال كلمة المرور الحالية.' : $passErr], 422);
         }
         if ($newPass !== $confirm) {
             json_response(['success' => false, 'message' => 'كلمتا المرور الجديدتان غير متطابقتين.'], 422);
@@ -51,8 +52,10 @@ if ($method === 'PUT') {
 
         $newHash = password_hash($newPass, PASSWORD_DEFAULT);
         $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$newHash, (int)$user['id']]);
+        session_regenerate_id(true);
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
         log_activity($pdo, (int)$user['id'], 'تغيير_كلمة_المرور', 'users', (int)$user['id'], 'قام المستخدم بتحديث كلمة مروره');
-        json_response(['success' => true, 'message' => 'تم تغيير كلمة المرور بنجاح.']);
+        json_response(['success' => true, 'message' => 'تم تغيير كلمة المرور بنجاح.', 'csrf_token' => $_SESSION['csrf_token']]);
     }
 
     $fullName = clean_string($input['full_name'] ?? '', 160);

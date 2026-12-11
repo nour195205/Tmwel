@@ -14,10 +14,10 @@ $user = require_api_auth();
 $pdo = get_db();
 $role = $user['role'];
 
-$kycDir = __DIR__ . '/../uploads/kyc';
-$kybDir = __DIR__ . '/../uploads/kyb';
-if (!is_dir($kycDir)) mkdir($kycDir, 0755, true);
-if (!is_dir($kybDir)) mkdir($kybDir, 0755, true);
+$kycDir = UPLOAD_BASE_DIR . '/kyc';
+$kybDir = UPLOAD_BASE_DIR . '/kyb';
+if (!is_dir($kycDir)) mkdir($kycDir, 0750, true);
+if (!is_dir($kybDir)) mkdir($kybDir, 0750, true);
 
 function save_compliance_upload(?string $b64, ?string $originalName, string $destDir, string $prefix): ?string
 {
@@ -35,11 +35,12 @@ function save_compliance_upload(?string $b64, ?string $originalName, string $des
         throw new InvalidArgumentException('الحد الأقصى لحجم الملف هو 5 ميجابايت.');
     }
     $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-    if (!in_array($ext, ['pdf', 'png', 'jpg', 'jpeg', 'webp'], true)) {
-        throw new InvalidArgumentException('أنواع الملفات المسموحة فقط: PDF, PNG, JPG, WEBP.');
+    $verifiedMime = validate_upload_binary($binary, $ext);
+    if ($verifiedMime === null) {
+        throw new InvalidArgumentException('محتوى الملف لا يطابق الأنواع المسموحة (PDF, PNG, JPG, WEBP).');
     }
     $stored = sprintf('%s_%s.%s', $prefix, bin2hex(random_bytes(8)), $ext);
-    file_put_contents($destDir . '/' . $stored, $binary);
+    file_put_contents($destDir . DIRECTORY_SEPARATOR . $stored, $binary);
     return $stored;
 }
 
@@ -68,17 +69,11 @@ if ($method === 'GET') {
                 http_response_code(404);
                 exit('المستند غير موجود.');
             }
-            $authorized = ($role === 'admin' || $role === 'analyst' || (int)$rec['user_id'] === (int)$user['id']);
-            if (!$authorized && $role === 'entity_rep' && !empty($user['financing_entity_id'])) {
-                $chk = $pdo->prepare('SELECT id FROM funding_requests WHERE user_id = ? AND financing_entity_id = ? LIMIT 1');
-                $chk->execute([(int)$rec['user_id'], (int)$user['financing_entity_id']]);
-                $authorized = (bool)$chk->fetchColumn();
-            }
-            if (!$authorized) {
+            if (!can_access_kyc_user($pdo, (int)$rec['user_id'], $user)) {
                 http_response_code(403);
                 exit('غير مصرح بالوصول لهذا المستند.');
             }
-            $filePath = $kycDir . '/' . basename($rec[$kycCols[$docType]]);
+            $filePath = resolve_safe_upload_path($kycDir, (string)$rec[$kycCols[$docType]]);
         } elseif (isset($kybCols[$docType])) {
             $stmt = $pdo->prepare('SELECT * FROM project_legal_docs WHERE id = ? LIMIT 1');
             $stmt->execute([$recId]);
@@ -91,13 +86,13 @@ if ($method === 'GET') {
                 http_response_code(403);
                 exit('غير مصرح بالوصول لهذا المستند.');
             }
-            $filePath = $kybDir . '/' . basename($rec[$kybCols[$docType]]);
+            $filePath = resolve_safe_upload_path($kybDir, (string)$rec[$kybCols[$docType]]);
         } else {
             http_response_code(400);
             exit('نوع المستند غير صالح.');
         }
 
-        if (!is_file($filePath)) {
+        if ($filePath === null || !is_file($filePath)) {
             http_response_code(404);
             exit('الملف غير موجود على الخادم.');
         }
@@ -105,8 +100,7 @@ if ($method === 'GET') {
         log_activity($pdo, (int)$user['id'], 'عرض_مستند_قانوني', 'compliance', $recId, "تنزيل مستند {$docType} للسجل #{$recId}");
         $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
         $mimeMap = ['pdf' => 'application/pdf', 'png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp'];
-        header('Content-Type: ' . ($mimeMap[$ext] ?? 'application/octet-stream'));
-        header('Content-Disposition: attachment; filename="' . basename($filePath) . '"');
+        send_secure_download_headers($mimeMap[$ext] ?? 'application/octet-stream', basename($filePath), (int)filesize($filePath));
         readfile($filePath);
         exit;
     }
@@ -277,21 +271,50 @@ if ($method === 'POST' && $action === 'save_legal') {
         json_response(['success' => false, 'message' => 'يرجى إدخال الشكل القانوني ورقم السجل التجاري والبطاقة الضريبية ونوع ضمان السداد.'], 422);
     }
 
-    try {
-        $crFile = save_compliance_upload($input['cr_base64'] ?? null, $input['cr_name'] ?? null, $kybDir, 'cr_' . $projectId);
-        $taxFile = save_compliance_upload($input['tax_base64'] ?? null, $input['tax_name'] ?? null, $kybDir, 'tax_' . $projectId);
-        $taxReturnFile = save_compliance_upload($input['tax_return_base64'] ?? null, $input['tax_return_name'] ?? null, $kybDir, 'taxret_' . $projectId);
-        $incomeFile = save_compliance_upload($input['income_base64'] ?? null, $input['income_name'] ?? null, $kybDir, 'income_' . $projectId);
-        $capitalFile = save_compliance_upload($input['capital_base64'] ?? null, $input['capital_name'] ?? null, $kybDir, 'capital_' . $projectId);
-        $licFile = save_compliance_upload($input['license_base64'] ?? null, $input['license_name'] ?? null, $kybDir, 'lic_' . $projectId);
-        $guaranteeFile = save_compliance_upload($input['guarantee_base64'] ?? null, $input['guarantee_name'] ?? null, $kybDir, 'guar_' . $projectId);
-    } catch (InvalidArgumentException $e) {
-        json_response(['success' => false, 'message' => $e->getMessage()], 422);
-    }
-
     $existsStmt = $pdo->prepare('SELECT * FROM project_legal_docs WHERE project_id = ? LIMIT 1');
     $existsStmt->execute([$projectId]);
     $existing = $existsStmt->fetch();
+
+    // التحقق من توفر المستندات الإلزامية قبل كتابة أي ملفات على القرص لمنع الملفات اليتيمة
+    $hasCr = (!empty($input['cr_base64']) && !empty($input['cr_name'])) || !empty($existing['cr_document_file']);
+    $hasTax = (!empty($input['tax_base64']) && !empty($input['tax_name'])) || !empty($existing['tax_document_file']);
+    $hasIncome = (!empty($input['income_base64']) && !empty($input['income_name'])) || !empty($existing['monthly_income_proof_file']);
+    $hasCapital = (!empty($input['capital_base64']) && !empty($input['capital_name'])) || !empty($existing['capital_proof_file']);
+
+    $missingProofs = [];
+    if (!$hasCr) $missingProofs[] = 'صورة السجل التجاري';
+    if (!$hasTax) $missingProofs[] = 'صورة البطاقة/السجل الضريبي';
+    if (!$hasIncome) $missingProofs[] = 'مستند إثبات الدخل الشهري (كشف حساب/قوائم مالية)';
+    if (!$hasCapital) $missingProofs[] = 'مستند إثبات رأس المال والأصول';
+    if ($missingProofs) {
+        json_response([
+            'success' => false,
+            'message' => 'لضمان السداد، يجب إرفاق المستندات الإلزامية التالية: ' . implode('، ', $missingProofs) . '.',
+        ], 422);
+    }
+
+    $uploadedNow = [];
+    try {
+        $crFile = save_compliance_upload($input['cr_base64'] ?? null, $input['cr_name'] ?? null, $kybDir, 'cr_' . $projectId);
+        if ($crFile) $uploadedNow[] = $crFile;
+        $taxFile = save_compliance_upload($input['tax_base64'] ?? null, $input['tax_name'] ?? null, $kybDir, 'tax_' . $projectId);
+        if ($taxFile) $uploadedNow[] = $taxFile;
+        $taxReturnFile = save_compliance_upload($input['tax_return_base64'] ?? null, $input['tax_return_name'] ?? null, $kybDir, 'taxret_' . $projectId);
+        if ($taxReturnFile) $uploadedNow[] = $taxReturnFile;
+        $incomeFile = save_compliance_upload($input['income_base64'] ?? null, $input['income_name'] ?? null, $kybDir, 'income_' . $projectId);
+        if ($incomeFile) $uploadedNow[] = $incomeFile;
+        $capitalFile = save_compliance_upload($input['capital_base64'] ?? null, $input['capital_name'] ?? null, $kybDir, 'capital_' . $projectId);
+        if ($capitalFile) $uploadedNow[] = $capitalFile;
+        $licFile = save_compliance_upload($input['license_base64'] ?? null, $input['license_name'] ?? null, $kybDir, 'lic_' . $projectId);
+        if ($licFile) $uploadedNow[] = $licFile;
+        $guaranteeFile = save_compliance_upload($input['guarantee_base64'] ?? null, $input['guarantee_name'] ?? null, $kybDir, 'guar_' . $projectId);
+        if ($guaranteeFile) $uploadedNow[] = $guaranteeFile;
+    } catch (InvalidArgumentException $e) {
+        foreach ($uploadedNow as $tmpName) {
+            @unlink($kybDir . DIRECTORY_SEPARATOR . basename($tmpName));
+        }
+        json_response(['success' => false, 'message' => $e->getMessage()], 422);
+    }
 
     $finalCr = $crFile ?: ($existing['cr_document_file'] ?? null);
     $finalTax = $taxFile ?: ($existing['tax_document_file'] ?? null);
@@ -300,18 +323,6 @@ if ($method === 'POST' && $action === 'save_legal') {
     $finalCapital = $capitalFile ?: ($existing['capital_proof_file'] ?? null);
     $finalLic = $licFile ?: ($existing['license_document_file'] ?? null);
     $finalGuar = $guaranteeFile ?: ($existing['guarantee_document_file'] ?? null);
-
-    $missingProofs = [];
-    if (!$finalCr) $missingProofs[] = 'صورة السجل التجاري';
-    if (!$finalTax) $missingProofs[] = 'صورة البطاقة/السجل الضريبي';
-    if (!$finalIncome) $missingProofs[] = 'مستند إثبات الدخل الشهري (كشف حساب/قوائم مالية)';
-    if (!$finalCapital) $missingProofs[] = 'مستند إثبات رأس المال والأصول';
-    if ($missingProofs) {
-        json_response([
-            'success' => false,
-            'message' => 'لضمان السداد، يجب إرفاق المستندات الإلزامية التالية: ' . implode('، ', $missingProofs) . '.',
-        ], 422);
-    }
 
     if ($existing) {
         $upd = $pdo->prepare(
@@ -371,6 +382,9 @@ if ($method === 'PUT' && in_array($action, ['review_kyc', 'review_legal'], true)
         if (!$targetUserId) {
             json_response(['success' => false, 'message' => 'ملف العميل غير موجود.'], 404);
         }
+        if (!can_access_kyc_user($pdo, (int)$targetUserId, $user)) {
+            json_response(['success' => false, 'message' => 'غير مصرح لك بمراجعة ملف عميل خارج نطاق الطلبات المسندة إليك.'], 403);
+        }
         $pdo->prepare('UPDATE customer_kyc SET verification_status=?, reviewer_notes=?, reviewed_by=?, reviewed_at=NOW() WHERE id=?')
             ->execute([$status, $notes ?: null, (int)$user['id'], $id]);
         create_notification($pdo, (int)$targetUserId, 'تحديث حالة التحقق الشخصي والبنكي (KYC)', 'حالة ملفك الآن: ' . (get_kyc_status_labels()[$status] ?? $status), 'kyc.php');
@@ -383,6 +397,9 @@ if ($method === 'PUT' && in_array($action, ['review_kyc', 'review_legal'], true)
     $row = $stmt->fetch();
     if (!$row) {
         json_response(['success' => false, 'message' => 'ملف المشروع القانوني غير موجود.'], 404);
+    }
+    if (!can_access_project($pdo, (int)$row['project_id'], $user)) {
+        json_response(['success' => false, 'message' => 'غير مصرح لك بمراجعة مستندات مشروع خارج نطاق صلاحياتك.'], 403);
     }
     $pdo->prepare('UPDATE project_legal_docs SET verification_status=?, reviewer_notes=?, reviewed_by=? WHERE id=?')
         ->execute([$status, $notes ?: null, (int)$user['id'], $id]);

@@ -11,6 +11,12 @@ $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
 $pdo = get_db();
 
 if ($method === 'POST') {
+    require_api_csrf();
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+    if (!check_rate_limit('contact_ip', $ip, 5, 900)) {
+        json_response(['success' => false, 'message' => 'تم إرسال عدة رسائل مؤخرًا. يرجى المحاولة مجددًا بعد 15 دقيقة.'], 429);
+    }
+
     $input = get_json_input();
     $name = clean_string($input['name'] ?? '', 150);
     $email = mb_strtolower(clean_string($input['email'] ?? '', 180), 'UTF-8');

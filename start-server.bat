@@ -12,7 +12,7 @@ if exist "%PHP_EXE%" if exist "%MARIADBD_EXE%" (
         timeout /t 2 /nobreak >NUL
     )
     start "" http://localhost:8080/login.php
-    "%PHP_EXE%" -S 127.0.0.1:8080
+    "%PHP_EXE%" -S 127.0.0.1:8080 router.php
     goto :eof
 )
 

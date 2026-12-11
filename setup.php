@@ -54,13 +54,13 @@ function run_database_setup(): array
     $pdo->exec($seedSql);
 
     // توليد كلمات مرور حقيقية عبر password_hash() لكل الحسابات التجريبية
-    $demoPassword = 'Tamweel@2026';
+    $demoPassword = (string)(getenv('DEMO_PASSWORD') ?: 'Tamweel@2026');
     $hash = password_hash($demoPassword, PASSWORD_DEFAULT);
     $upd = $pdo->prepare('UPDATE users SET password_hash = ?');
     $upd->execute([$hash]);
 
-    // إنشاء ملفات PDF تجريبية صالحة للبيانات المبدئية في uploads/kyb
-    $kybDir = __DIR__ . '/uploads/kyb';
+    // إنشاء ملفات PDF تجريبية صالحة للبيانات المبدئية في مسار التخزين الآمن
+    $kybDir = UPLOAD_BASE_DIR . '/kyb';
     if (!is_dir($kybDir)) {
         mkdir($kybDir, 0755, true);
     }
@@ -95,7 +95,7 @@ if ($isCli) {
     exit(0);
 }
 
-// حماية الإنتاج: إذا كانت قاعدة البيانات مهيأة مسبقًا، لا يُسمح بإعادة التهيئة عبر الويب إلا لمدير النظام المسجل
+// حماية الإنتاج: منع تشغيل setup.php عبر الويب إلا في البيئة المحلية أو بواسطة مدير النظام المسجل
 require_once __DIR__ . '/includes/auth.php';
 $alreadyInitialized = false;
 try {
@@ -105,6 +105,7 @@ try {
     $alreadyInitialized = false;
 }
 
+$isLocalhost = in_array((string)($_SERVER['REMOTE_ADDR'] ?? ''), ['127.0.0.1', '::1'], true);
 if ($alreadyInitialized) {
     $currentUser = current_user();
     if (!$currentUser || $currentUser['role'] !== 'admin') {
@@ -112,25 +113,28 @@ if ($alreadyInitialized) {
         include __DIR__ . '/includes/forbidden_view.php';
         exit;
     }
+} elseif (APP_ENV !== 'local' && !$isLocalhost) {
+    http_response_code(403);
+    include __DIR__ . '/includes/forbidden_view.php';
+    exit;
 }
 
 $csrf = get_csrf_token();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if ($alreadyInitialized && !verify_csrf_token($_POST['csrf_token'] ?? null)) {
+    if (!verify_csrf_token($_POST['csrf_token'] ?? null)) {
         $error = 'رمز الأمان غير صالح، يرجى تحديث الصفحة.';
     } else {
         try {
             $stats = run_database_setup();
             $message = sprintf(
-                'تمت تهيئة قاعدة البيانات بنجاح! (%d مستخدمين، %d مشروعات، %d طلبات تمويل). كلمة المرور التجريبية الموحدة: %s',
+                'تمت تهيئة قاعدة البيانات بنجاح! (%d مستخدمين، %d مشروعات، %d طلبات تمويل).',
                 $stats['users'],
                 $stats['projects'],
-                $stats['requests'],
-                $stats['password']
+                $stats['requests']
             );
         } catch (Throwable $e) {
-            $error = 'فشلت التهيئة: ' . $e->getMessage();
+            $error = 'فشلت التهيئة؛ يرجى مراجعة إعدادات قاعدة البيانات.';
         }
     }
 }

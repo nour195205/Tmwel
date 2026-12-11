@@ -54,12 +54,12 @@ render_layout_start('الملف الشخصي وإعدادات الأمان', 'pr
                     <input type="password" id="currPass" class="form-control" required>
                 </div>
                 <div class="form-group full">
-                    <label class="form-label">كلمة المرور الجديدة (6 أحرف فأكثر) *</label>
-                    <input type="password" id="newPass" class="form-control" required minlength="6">
+                    <label class="form-label">كلمة المرور الجديدة (8 أحرف فأكثر بأحرف وأرقام) *</label>
+                    <input type="password" id="newPass" class="form-control" required minlength="8">
                 </div>
                 <div class="form-group full">
                     <label class="form-label">تأكيد كلمة المرور الجديدة *</label>
-                    <input type="password" id="confPass" class="form-control" required minlength="6">
+                    <input type="password" id="confPass" class="form-control" required minlength="8">
                 </div>
                 <div class="form-group full" style="align-items:flex-end;">
                     <button type="submit" class="btn btn-navy">تحديث كلمة المرور</button>
@@ -120,6 +120,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     confirm_password: document.getElementById('confPass').value,
                 }
             });
+            if (res.csrf_token) {
+                window.CSRF_TOKEN = res.csrf_token;
+                const meta = document.querySelector('meta[name="csrf-token"]');
+                if (meta) meta.setAttribute('content', res.csrf_token);
+            }
             App.toast(res.message);
             document.getElementById('passwordForm').reset();
         } catch (err) {

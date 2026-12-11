@@ -26,25 +26,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '') {
             $error = 'يرجى إدخال البريد الإلكتروني وكلمة المرور.';
         } else {
-            try {
-                $pdo = get_db();
-                $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
-                $stmt->execute([$email]);
-                $user = $stmt->fetch();
+            $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+            if (!check_rate_limit('login_ip', $ip, 20, 900) || !check_rate_limit('login_email', $email, 10, 900)) {
+                http_response_code(429);
+                $error = 'تم تجاوز عدد محاولات تسجيل الدخول المسموح بها. يرجى المحاولة بعد 15 دقيقة.';
+            } else {
+                try {
+                    $pdo = get_db();
+                    $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
+                    $stmt->execute([$email]);
+                    $user = $stmt->fetch();
 
-                if (!$user || !password_verify($password, $user['password_hash'])) {
-                    $error = 'بيانات الدخول غير صحيحة.';
-                } elseif ($user['status'] !== 'active') {
-                    $error = 'هذا الحساب معطل حاليًا، يرجى التواصل مع مدير النظام.';
-                } else {
-                    login_user($user);
-                    log_activity($pdo, (int)$user['id'], 'تسجيل_دخول', 'users', (int)$user['id'], 'تسجيل دخول ناجح إلى النظام');
-                    header('Location: dashboard.php');
-                    exit;
+                    // التحقق الثابت زمنيًا لتقليل تسريب وجود الحسابات عبر فروق التوقيت
+                    $dummyHash = '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+                    $validPass = password_verify($password, $user ? (string)$user['password_hash'] : $dummyHash);
+
+                    if (!$user || !$validPass) {
+                        $error = 'بيانات الدخول غير صحيحة.';
+                    } elseif ($user['status'] !== 'active') {
+                        $error = 'هذا الحساب معطل حاليًا، يرجى التواصل مع مدير النظام.';
+                    } else {
+                        login_user($user);
+                        log_activity($pdo, (int)$user['id'], 'تسجيل_دخول', 'users', (int)$user['id'], 'تسجيل دخول ناجح إلى النظام');
+                        header('Location: dashboard.php');
+                        exit;
+                    }
+                } catch (PDOException $e) {
+                    $dbMissing = true;
+                    $error = 'تعذر الاتصال بقاعدة البيانات أو الجداول غير مهيأة بعد.';
                 }
-            } catch (PDOException $e) {
-                $dbMissing = true;
-                $error = 'تعذر الاتصال بقاعدة البيانات أو الجداول غير مهيأة بعد.';
             }
         }
     }
@@ -76,8 +86,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </p>
             </div>
 
+            <?php if (APP_DEMO_MODE): ?>
             <div class="demo-box">
-                <strong style="display:block;margin-bottom:6px;">حسابات تجريبية للاختبار (كلمة المرور: Tamweel@2026)</strong>
+                <strong style="display:block;margin-bottom:6px;">حسابات تجريبية للاختبار (وضع العرض التجريبي فقط)</strong>
                 <button type="button" class="demo-btn" onclick="fillDemo('admin@tamweel.local')">
                     <span>مدير النظام (Admin)</span><span>admin@tamweel.local</span>
                 </button>
@@ -91,6 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <span>ممثل جهة التمويل (Entity Rep)</span><span>entity1@tamweel.local</span>
                 </button>
             </div>
+            <?php endif; ?>
         </aside>
 
         <section class="auth-card">
@@ -129,11 +141,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </section>
     </div>
 
+    <?php if (APP_DEMO_MODE): ?>
     <script>
         function fillDemo(email) {
             document.getElementById('email').value = email;
-            document.getElementById('password').value = 'Tamweel@2026';
+            document.getElementById('password').focus();
         }
     </script>
+    <?php endif; ?>
 </body>
 </html>

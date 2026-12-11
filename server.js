@@ -13,6 +13,62 @@ const url = require('url');
 const PORT = Number(process.env.PORT || 8080);
 const ROOT = __dirname;
 const STORE_PATH = path.join(ROOT, 'database', 'local_store.json');
+const APP_ENV = String(process.env.APP_ENV || 'production').toLowerCase();
+const APP_DEMO_MODE = String(process.env.APP_DEMO_MODE || 'false').toLowerCase() === 'true';
+const UPLOAD_ROOT = process.env.UPLOAD_DIR ? path.resolve(process.env.UPLOAD_DIR) : path.join(ROOT, 'uploads');
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const SECURITY_HEADERS = {
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+};
+
+function sanitizeCsvCell(val) {
+    const str = String(val ?? '');
+    return /^[\s]*[=+\-@\t\r]/.test(str) ? "'" + str : str;
+}
+
+function escapeJsonForScript(obj) {
+    return JSON.stringify(obj)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+function validateStrongPassword(pw) {
+    if (typeof pw !== 'string' || pw.length < 8) return 'كلمة المرور يجب أن لا تقل عن 8 أحرف.';
+    if (!/[A-Za-z\u0600-\u06FF]/.test(pw) || !/\d/.test(pw)) return 'كلمة المرور يجب أن تحتوي على أحرف وأرقام على الأقل.';
+    return null;
+}
+
+function validateUploadBuffer(buf, ext) {
+    const e = String(ext || '').toLowerCase();
+    const map = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+    if (!map[e] || !Buffer.isBuffer(buf) || buf.length === 0) return null;
+    if (e === 'pdf' && buf.subarray(0, 5).toString('ascii') === '%PDF-') return map[e];
+    if (e === 'png' && buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return map[e];
+    if ((e === 'jpg' || e === 'jpeg') && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return map[e];
+    if (e === 'webp' && buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return map[e];
+    return null;
+}
+
+const rateBuckets = new Map();
+function checkRateLimit(bucket, key, maxAttempts, windowMs) {
+    const now = Date.now();
+    const fullKey = `${bucket}:${key}`;
+    const list = (rateBuckets.get(fullKey) || []).filter(t => now - t < windowMs);
+    if (list.length >= maxAttempts) {
+        rateBuckets.set(fullKey, list);
+        return false;
+    }
+    list.push(now);
+    rateBuckets.set(fullKey, list);
+    return true;
+}
 
 const APP_NAME = 'نظام تحليل تمويل المشروعات الصغيرة وريادة الأعمال';
 const APP_SHORT_NAME = 'تمويلك | التحليل المالي';
@@ -315,10 +371,10 @@ function addMonthsYmd(baseDateStr, monthsToAdd) {
 }
 
 function generateRepaymentInstallments(store, reqObj, dec, recordedBy) {
-    const months = Math.max(1, Number(dec.approved_months || 0));
+    const months = Math.min(360, Math.max(1, Number(dec.approved_months || 0)));
     const principal = Number(dec.approved_amount || 0);
     if (principal <= 0 || months <= 0) return 0;
-    const rate = Number(dec.annual_rate_percent || 0);
+    const rate = Math.max(0, Math.min(100, Number(dec.annual_rate_percent || 0)));
     const metrics = calculateFinancialMetrics(1, 0, principal, months, rate, 0);
     const monthly = metrics.expected_monthly_installment;
     let added = 0;
@@ -418,9 +474,33 @@ function getSession(req, res) {
     if (!sid || !sessions.has(sid)) {
         sid = crypto.randomBytes(24).toString('hex');
         sessions.set(sid, { userId: null, csrf: crypto.randomBytes(24).toString('hex') });
-        res.setHeader('Set-Cookie', `TAMWEEL_SESSID=${sid}; HttpOnly; SameSite=Lax; Path=/`);
+        const secureAttr = (req.headers['x-forwarded-proto'] === 'https') ? '; Secure' : '';
+        res.setHeader('Set-Cookie', `TAMWEEL_SESSID=${sid}; HttpOnly; SameSite=Lax; Path=/${secureAttr}`);
     }
     return { sid, data: sessions.get(sid) };
+}
+
+function rotateSession(req, res, session, userId) {
+    sessions.delete(session.sid);
+    const newSid = crypto.randomBytes(24).toString('hex');
+    const newData = { userId, csrf: crypto.randomBytes(24).toString('hex') };
+    sessions.set(newSid, newData);
+    const secureAttr = (req.headers['x-forwarded-proto'] === 'https') ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `TAMWEEL_SESSID=${newSid}; HttpOnly; SameSite=Lax; Path=/${secureAttr}`);
+    session.sid = newSid;
+    session.data = newData;
+}
+
+function canAccessKycUser(store, targetUserId, user) {
+    if (user.role === 'admin') return true;
+    if (user.role === 'project_owner') return targetUserId === user.id;
+    if (user.role === 'analyst') {
+        return store.funding_requests.some(fr => fr.user_id === targetUserId && (fr.assigned_analyst_id === user.id || fr.assigned_analyst_id === null));
+    }
+    if (user.role === 'entity_rep') {
+        return store.funding_requests.some(fr => fr.user_id === targetUserId && fr.financing_entity_id === user.financing_entity_id);
+    }
+    return false;
 }
 
 function getCurrentUser(store, session) {
@@ -444,6 +524,7 @@ function getCurrentUser(store, session) {
 
 function sendJson(res, data, status = 200) {
     res.writeHead(status, {
+        ...SECURITY_HEADERS,
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
     });
@@ -451,20 +532,38 @@ function sendJson(res, data, status = 200) {
 }
 
 function sendHtml(res, html, status = 200) {
-    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(status, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/html; charset=utf-8',
+    });
     res.end(html);
 }
 
 function redirect(res, location) {
-    res.writeHead(302, { Location: location });
+    res.writeHead(302, { ...SECURITY_HEADERS, Location: location });
     res.end();
 }
 
 function readBody(req) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
         const chunks = [];
-        req.on('data', c => chunks.push(c));
-        req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        let total = 0;
+        let exceeded = false;
+        req.on('data', c => {
+            total += c.length;
+            if (total > MAX_BODY_BYTES) {
+                exceeded = true;
+                req.destroy();
+                return reject(new Error('PAYLOAD_TOO_LARGE'));
+            }
+            chunks.push(c);
+        });
+        req.on('end', () => {
+            if (!exceeded) resolve(Buffer.concat(chunks).toString('utf8'));
+        });
+        req.on('error', () => {
+            if (!exceeded) resolve('');
+        });
     });
 }
 
@@ -552,7 +651,7 @@ function renderLayoutShell(pageTitle, activePage, user, csrf, bodyHtml, extraScr
         .map(i => `<a href="${i.href}" class="nav-link ${activePage === i.id ? 'active' : ''}"><span class="nav-icon">${i.icon}</span><span>${esc(i.label)}</span></a>`)
         .join('');
 
-    const appUserJson = JSON.stringify({
+    const appUserJson = escapeJsonForScript({
         id: user.id,
         full_name: user.full_name,
         role: user.role,
@@ -574,7 +673,7 @@ function renderLayoutShell(pageTitle, activePage, user, csrf, bodyHtml, extraScr
     <link rel="stylesheet" href="assets/css/app.css">
     <script>
         window.APP_USER = ${appUserJson};
-        window.CSRF_TOKEN = ${JSON.stringify(csrf)};
+        window.CSRF_TOKEN = ${escapeJsonForScript(csrf)};
     </script>
 </head>
 <body class="app-body">
@@ -599,7 +698,7 @@ function renderLayoutShell(pageTitle, activePage, user, csrf, bodyHtml, extraScr
             <nav class="sidebar-nav" aria-label="القائمة الرئيسية">${navHtml}</nav>
             <div class="sidebar-footer">
                 <a href="index.php" class="nav-link subtle"><span class="nav-icon">🌐</span><span>الصفحة التعريفية</span></a>
-                <a href="logout.php" class="nav-link danger-link"><span class="nav-icon">🚪</span><span>تسجيل الخروج</span></a>
+                <form method="post" action="logout.php" style="margin:0;"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="nav-link danger-link" style="width:100%;background:none;border:none;cursor:pointer;text-align:right;font:inherit;"><span class="nav-icon">🚪</span><span>تسجيل الخروج</span></button></form>
             </div>
         </aside>
         <div id="sidebarOverlay" class="sidebar-overlay"></div>
@@ -630,7 +729,7 @@ function renderLayoutShell(pageTitle, activePage, user, csrf, bodyHtml, extraScr
                         </div>
                     </div>
                     <a href="requests.php" class="btn btn-sm btn-outline">طلبات التمويل</a>
-                    <a href="logout.php" class="btn btn-sm btn-danger-outline">خروج</a>
+                    <form method="post" action="logout.php" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="${esc(csrf)}"><button type="submit" class="btn btn-sm btn-danger-outline">خروج</button></form>
                 </div>
             </header>
             <main class="main-content">${bodyHtml}</main>
@@ -641,7 +740,9 @@ function renderLayoutShell(pageTitle, activePage, user, csrf, bodyHtml, extraScr
         </div>
     </div>
     <script src="assets/js/app.js"></script>
-    ${extraScripts.map(s => `<script src="${esc(s)}"></script>`).join('')}
+    ${extraScripts.map(s => (typeof s === 'object' && s.src)
+        ? `<script src="${esc(s.src)}"${s.integrity ? ` integrity="${esc(s.integrity)}" crossorigin="anonymous"` : ''}></script>`
+        : `<script src="${esc(s)}"></script>`).join('')}
 </body>
 </html>`;
 }
@@ -660,9 +761,18 @@ function renderPhpPage(filename, user, csrf) {
         pageTitle = startMatch[1];
         activePage = startMatch[2];
     }
-    const endMatch = raw.match(/render_layout_end\(\s*\[([\s\S]*?)\]\s*\)/);
+    const endMatch = raw.match(/render_layout_end\(\s*\[([\s\S]*)\]\s*\)/);
     if (endMatch) {
-        extraScripts = [...endMatch[1].matchAll(/'([^']+)'/g)].map(m => m[1]);
+        const block = endMatch[1];
+        const objMatches = [...block.matchAll(/\[\s*'src'\s*=>\s*'([^']+)'\s*,\s*'integrity'\s*=>\s*'([^']+)'\s*,?\s*\]/g)];
+        let rest = block;
+        for (const m of objMatches) {
+            extraScripts.push({ src: m[1], integrity: m[2] });
+            rest = rest.replace(m[0], '');
+        }
+        for (const m of rest.matchAll(/'([^']+)'/g)) {
+            extraScripts.push(m[1]);
+        }
     }
 
     // استخراج المحتوى بين render_layout_start و render_layout_end
@@ -746,12 +856,13 @@ function renderPhpPage(filename, user, csrf) {
     return renderLayoutShell(pageTitle, activePage, user, csrf, body, extraScripts);
 }
 
-function renderIndexPage(user) {
+function renderIndexPage(user, csrf = '') {
     return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="${esc(csrf)}">
     <title>${esc(APP_NAME)}</title>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="assets/css/app.css">
@@ -831,13 +942,15 @@ function renderIndexPage(user) {
         document.getElementById('contactForm').addEventListener('submit', async (e) => {
             e.preventDefault();
             const fb = document.getElementById('contactFeedback');
+            const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+            const showMsg = (txt, cls) => { fb.textContent = ''; const d = document.createElement('div'); d.className = 'alert ' + cls; d.textContent = txt; fb.appendChild(d); };
             try {
-                const res = await fetch('api/contact.php', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify({ name: document.getElementById('cntName').value, email: document.getElementById('cntEmail').value, phone: document.getElementById('cntPhone').value, subject: document.getElementById('cntSubject').value, message: document.getElementById('cntMessage').value }) });
+                const res = await fetch('api/contact.php', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-CSRF-TOKEN': csrf }, body: JSON.stringify({ name: document.getElementById('cntName').value, email: document.getElementById('cntEmail').value, phone: document.getElementById('cntPhone').value, subject: document.getElementById('cntSubject').value, message: document.getElementById('cntMessage').value }) });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'تعذر إرسال الرسالة');
-                fb.innerHTML = '<div class="alert alert-success">' + data.message + '</div>';
+                showMsg(data.message, 'alert-success');
                 document.getElementById('contactForm').reset();
-            } catch (err) { fb.innerHTML = '<div class="alert alert-danger">' + err.message + '</div>'; }
+            } catch (err) { showMsg(err.message, 'alert-danger'); }
         });
     </script>
 </body></html>`;
@@ -860,13 +973,13 @@ function renderLoginPage(csrf, error = null, prefillEmail = '') {
                 <h2 style="font-size:24px;margin-bottom:10px;">مرحبًا بعودتك إلى منصة التمويل والتحليل المالي</h2>
                 <p style="color:#cbd5e1;font-size:14px;">منصة متكاملة تربط رواد الأعمال بالمحللين الماليين وجهات التمويل وفق صلاحيات دقيقة وتقارير واضحة.</p>
             </div>
-            <div class="demo-box">
-                <strong style="display:block;margin-bottom:6px;">حسابات تجريبية للاختبار (كلمة المرور: Tamweel@2026)</strong>
+            ${APP_DEMO_MODE ? `<div class="demo-box">
+                <strong style="display:block;margin-bottom:6px;">حسابات تجريبية للاختبار (وضع العرض التجريبي فقط)</strong>
                 <button type="button" class="demo-btn" onclick="fillDemo('admin@tamweel.local')"><span>مدير النظام (Admin)</span><span>admin@tamweel.local</span></button>
                 <button type="button" class="demo-btn" onclick="fillDemo('owner1@tamweel.local')"><span>صاحب مشروع (Project Owner)</span><span>owner1@tamweel.local</span></button>
                 <button type="button" class="demo-btn" onclick="fillDemo('analyst@tamweel.local')"><span>محلل التمويل (Funding Analyst)</span><span>analyst@tamweel.local</span></button>
                 <button type="button" class="demo-btn" onclick="fillDemo('entity1@tamweel.local')"><span>ممثل جهة التمويل (Entity Rep)</span><span>entity1@tamweel.local</span></button>
-            </div>
+            </div>` : ''}
         </aside>
         <section class="auth-card">
             <h1 style="color:var(--navy-900);font-size:24px;margin-bottom:6px;">تسجيل الدخول</h1>
@@ -885,7 +998,7 @@ function renderLoginPage(csrf, error = null, prefillEmail = '') {
             </div>
         </section>
     </div>
-    <script>function fillDemo(email){document.getElementById('email').value=email;document.getElementById('password').value='Tamweel@2026';}</script>
+    ${APP_DEMO_MODE ? `<script>function fillDemo(email){document.getElementById('email').value=email;document.getElementById('password').focus();}</script>` : ''}
 </body></html>`;
 }
 
@@ -893,7 +1006,7 @@ function renderForgotPasswordPage(csrf, token = '', error = null, success = null
     return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="referrer" content="no-referrer">
     <title>استعادة كلمة المرور | ${esc(APP_SHORT_NAME)}</title>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="assets/css/app.css">
@@ -908,9 +1021,8 @@ function renderForgotPasswordPage(csrf, token = '', error = null, success = null
         ${token ? `
             <form method="post" style="display:flex;flex-direction:column;gap:14px;">
                 <input type="hidden" name="csrf_token" value="${esc(csrf)}">
-                <input type="hidden" name="token" value="${esc(token)}">
-                <div class="form-group"><label class="form-label">كلمة المرور الجديدة (6 أحرف فأكثر) *</label><input type="password" name="new_password" class="form-control" required minlength="6"></div>
-                <div class="form-group"><label class="form-label">تأكيد كلمة المرور الجديدة *</label><input type="password" name="confirm_password" class="form-control" required minlength="6"></div>
+                <div class="form-group"><label class="form-label">كلمة المرور الجديدة (8 أحرف فأكثر بأحرف وأرقام) *</label><input type="password" name="new_password" class="form-control" required minlength="8"></div>
+                <div class="form-group"><label class="form-label">تأكيد كلمة المرور الجديدة *</label><input type="password" name="confirm_password" class="form-control" required minlength="8"></div>
                 <button type="submit" class="btn btn-primary">حفظ كلمة المرور الجديدة</button>
             </form>
         ` : `
@@ -990,35 +1102,62 @@ const MIME_TYPES = {
 
 const server = http.createServer(async (req, res) => {
     const parsed = url.parse(req.url, true);
-    let pathname = decodeURIComponent(parsed.pathname || '/');
+    let pathname;
+    try {
+        pathname = decodeURIComponent(parsed.pathname || '/');
+    } catch {
+        res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('400 Bad Request');
+    }
     if (pathname === '/') pathname = '/index.php';
 
     const method = req.method.toUpperCase();
+    const clientIp = String(req.socket?.remoteAddress || '127.0.0.1');
     const session = getSession(req, res);
     const store = loadStore();
     const user = getCurrentUser(store, session);
 
-    // 1. الملفات الثابتة
-    if (!pathname.endsWith('.php')) {
-        const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-        const fullPath = path.join(ROOT, safePath);
-        if (fullPath.startsWith(ROOT) && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-            const ext = path.extname(fullPath).toLowerCase();
-            res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-            fs.createReadStream(fullPath).pipe(res);
-            return;
+    // 1. الملفات الثابتة: مسموح فقط بمجلد /assets/ لمنع تسريب قاعدة البيانات أو المرفقات أو كود PHP
+    if (!pathname.toLowerCase().endsWith('.php')) {
+        const assetsRoot = path.resolve(ROOT, 'assets');
+        if (pathname.startsWith('/assets/')) {
+            const rel = pathname.slice('/assets/'.length);
+            const fullPath = path.resolve(assetsRoot, rel);
+            if (fullPath.startsWith(assetsRoot + path.sep) && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+                const ext = path.extname(fullPath).toLowerCase();
+                res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+                fs.createReadStream(fullPath).pipe(res);
+                return;
+            }
         }
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('404 Not Found');
         return;
     }
 
-    const rawBody = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? await readBody(req) : '';
+    let rawBody = '';
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        try {
+            rawBody = await readBody(req);
+        } catch (err) {
+            if (err && err.message === 'PAYLOAD_TOO_LARGE') {
+                return sendJson(res, { success: false, message: 'حجم الطلب يتجاوز الحد الأقصى المسموح.' }, 413);
+            }
+            return sendJson(res, { success: false, message: 'تعذر قراءة بيانات الطلب.' }, 400);
+        }
+    }
     const input = parseBodyParams(req, rawBody);
 
     // 2. مسارات API
     if (pathname.startsWith('/api/')) {
         if (pathname === '/api/contact.php' && method === 'POST') {
+            const cToken = req.headers['x-csrf-token'] || input.csrf_token || '';
+            if (!cToken || cToken !== session.data.csrf) {
+                return sendJson(res, { success: false, message: 'انتهت صلاحية رمز الأمان (CSRF)، يرجى تحديث الصفحة.' }, 419);
+            }
+            if (!checkRateLimit('contact', clientIp, 5, 15 * 60 * 1000)) {
+                return sendJson(res, { success: false, message: 'تم إرسال عدة رسائل مؤخرًا. يرجى المحاولة لاحقًا.' }, 429);
+            }
             const name = String(input.name || '').trim();
             const email = String(input.email || '').trim().toLowerCase();
             const phone = String(input.phone || '').trim();
@@ -1067,10 +1206,16 @@ const server = http.createServer(async (req, res) => {
         if (pathname === '/api/users.php') {
             if (method === 'GET' && parsed.query.mode === 'owners') {
                 if (!['admin', 'analyst'].includes(user.role)) return sendJson(res, { success: false, message: 'غير مصرح.' }, 403);
-                const owners = store.users.filter(u => u.role === 'project_owner').map(u => {
+                const owners = store.users.filter(u => {
+                    if (u.role !== 'project_owner') return false;
+                    if (user.role === 'analyst') {
+                        return store.funding_requests.some(fr => fr.user_id === u.id && (fr.assigned_analyst_id === user.id || fr.assigned_analyst_id === null));
+                    }
+                    return true;
+                }).map(u => {
                     const ps = store.projects.filter(p => p.user_id === u.id);
                     const rs = store.funding_requests.filter(r => r.user_id === u.id);
-                    return { id: u.id, full_name: u.full_name, email: u.email, phone: u.phone, city: u.city, national_id: u.national_id, job_title: u.job_title, status: u.status, projects_count: ps.length, total_capital: ps.reduce((s, p) => s + Number(p.capital || 0), 0), requests_count: rs.length };
+                    return { id: u.id, full_name: u.full_name, email: u.email, phone: u.phone, city: u.city, national_id: user.role === 'admin' ? u.national_id : maskSensitive(u.national_id), job_title: u.job_title, status: u.status, projects_count: ps.length, total_capital: ps.reduce((s, p) => s + Number(p.capital || 0), 0), requests_count: rs.length };
                 }).reverse();
                 return sendJson(res, { success: true, owners });
             }
@@ -1197,9 +1342,12 @@ const server = http.createServer(async (req, res) => {
                 const p = store.projects.find(x => x.id === id);
                 if (!p) return sendJson(res, { success: false, message: 'المشروع غير موجود.' }, 404);
                 if (user.role === 'project_owner' && p.user_id !== user.id) return sendJson(res, { success: false, message: 'غير مصرح لك بحذف مشروع لا تملكه.' }, 403);
+                if (store.funding_requests.some(r => r.project_id === id)) {
+                    return sendJson(res, { success: false, message: 'لا يمكن حذف مشروع مرتبط بطلبات أو عقود تمويل حفاظًا على السجلات المالية.' }, 409);
+                }
                 store.projects = store.projects.filter(x => x.id !== id);
                 store.expenses = store.expenses.filter(e => e.project_id !== id);
-                store.funding_requests = store.funding_requests.filter(r => r.project_id !== id);
+                store.revenues = store.revenues.filter(r => r.project_id !== id);
                 logActivity(store, user.id, 'حذف_مشروع', 'projects', id, `حذف المشروع: ${p.name}`);
                 saveStore(store);
                 return sendJson(res, { success: true, message: 'تم حذف المشروع بنجاح.' });
@@ -1232,7 +1380,9 @@ const server = http.createServer(async (req, res) => {
                 const ex = store.expenses.find(e => e.id === id);
                 if (!ex) return sendJson(res, { success: false, message: 'المصروف غير موجود.' }, 404);
                 if (user.role === 'project_owner' && !canAccessProject(store, ex.project_id, user)) return sendJson(res, { success: false, message: 'غير مصرح.' }, 403);
-                ex.project_id = Number(input.project_id || ex.project_id);
+                const newProjId = Number(input.project_id || ex.project_id);
+                if (user.role === 'project_owner' && !canAccessProject(store, newProjId, user)) return sendJson(res, { success: false, message: 'غير مصرح لك بربط المصروف بمشروع لا تملكه.' }, 403);
+                ex.project_id = newProjId;
                 ex.expense_type = String(input.expense_type || ex.expense_type);
                 ex.amount = Number(input.amount || ex.amount);
                 ex.expense_date = String(input.expense_date || ex.expense_date);
@@ -1325,6 +1475,9 @@ const server = http.createServer(async (req, res) => {
                     if (!kycRow || Number(kycRow.legal_consent) !== 1) {
                         return sendJson(res, { success: false, message: 'يجب استكمال بيانات الهوية والحساب البنكي والموافقة القانونية في صفحة "الملف القانوني والبنكي" قبل تقديم طلب التمويل.' }, 422);
                     }
+                    if (kycRow.verification_status !== 'verified') {
+                        return sendJson(res, { success: false, message: 'يجب اعتماد ملف التحقق الشخصي والبنكي (KYC) قبل تقديم طلب التمويل.' }, 422);
+                    }
                     const kybRow = store.project_legal_docs.find(d => d.project_id === proj.id);
                     const miss = [];
                     if (!kybRow || !kybRow.cr_document_file) miss.push('السجل التجاري');
@@ -1333,6 +1486,9 @@ const server = http.createServer(async (req, res) => {
                     if (!kybRow || !kybRow.capital_proof_file) miss.push('إثبات رأس المال');
                     if (miss.length) {
                         return sendJson(res, { success: false, message: 'لا يمكن تقديم طلب التمويل قبل إرفاق مستندات ضمان السداد للمشروع: ' + miss.join('، ') + '.' }, 422);
+                    }
+                    if (kybRow.verification_status !== 'verified') {
+                        return sendJson(res, { success: false, message: 'يجب اعتماد المستندات القانونية للمشروع (KYB) قبل تقديم طلب التمويل.' }, 422);
                     }
                 }
                 const amt = Number(input.requested_amount || 0), months = Number(input.repayment_months || 0);
@@ -1353,13 +1509,20 @@ const server = http.createServer(async (req, res) => {
             if (method === 'PUT') {
                 const reqObj = authReqs.find(r => r.id === Number(input.id));
                 if (!reqObj) return sendJson(res, { success: false, message: 'الطلب غير موجود أو غير مصرح.' }, 404);
+                if (user.role === 'entity_rep') return sendJson(res, { success: false, message: 'غير مصرح بتعديل الطلب.' }, 403);
                 if (user.role === 'analyst') {
+                    if (['approved', 'conditional', 'rejected', 'cancelled'].includes(reqObj.status)) {
+                        return sendJson(res, { success: false, message: 'لا يمكن تغيير حالة طلب تم البت فيه نهائيًا أو إلغاؤه.' }, 422);
+                    }
                     reqObj.assigned_analyst_id = user.id;
                     reqObj.status = 'under_study';
                     saveStore(store);
                     return sendJson(res, { success: true, message: 'تم استلام طلب التمويل للمراجعة والتحليل المالي.' });
                 }
                 if (user.role === 'project_owner') {
+                    if (!['pending', 'under_study'].includes(reqObj.status)) {
+                        return sendJson(res, { success: false, message: 'لا يمكن تعديل أو إلغاء الطلب بعد مرحلة التحليل أو القرار النهائي.' }, 422);
+                    }
                     if (input.action === 'cancel' || input.status === 'cancelled') {
                         reqObj.status = 'cancelled';
                         saveStore(store);
@@ -1390,9 +1553,14 @@ const server = http.createServer(async (req, res) => {
                 const id = Number(input.id || parsed.query.id || 0);
                 const reqObj = authReqs.find(r => r.id === id);
                 if (!reqObj) return sendJson(res, { success: false, message: 'الطلب غير موجود.' }, 404);
+                if (user.role === 'project_owner' && !['pending', 'cancelled'].includes(reqObj.status)) {
+                    return sendJson(res, { success: false, message: 'يمكن حذف الطلب فقط إذا كان جديدًا أو ملغى.' }, 422);
+                }
+                if (store.financing_decisions.some(d => d.funding_request_id === id) || store.loan_repayments.some(lr => lr.funding_request_id === id)) {
+                    return sendJson(res, { success: false, message: 'لا يمكن حذف طلب تمويل مرتبط بقرار رسمي أو جدول أقساط سداد.' }, 409);
+                }
                 store.funding_requests = store.funding_requests.filter(r => r.id !== id);
                 store.financial_analyses = store.financial_analyses.filter(a => a.funding_request_id !== id);
-                store.financing_decisions = store.financing_decisions.filter(d => d.funding_request_id !== id);
                 saveStore(store);
                 return sendJson(res, { success: true, message: 'تم حذف طلب التمويل بنجاح.' });
             }
@@ -1426,11 +1594,16 @@ const server = http.createServer(async (req, res) => {
             }
             if (!['admin', 'analyst'].includes(user.role)) return sendJson(res, { success: false, message: 'التحليل المالي متاح للمحلل أو المدير فقط.' }, 403);
             if (input.action === 'preview') {
-                const metrics = calculateFinancialMetrics(Number(input.total_revenues || 0), Number(input.total_expenses || 0), Number(input.requested_amount || 0), Number(input.repayment_months || 12), Number(input.assumed_annual_rate || DEFAULT_ANNUAL_RATE_PERCENT), Number(input.existing_obligations || 0));
+                const prevMonths = Math.min(360, Math.max(1, Number(input.repayment_months || 12)));
+                const prevRate = Math.max(0, Math.min(100, Number(input.assumed_annual_rate ?? DEFAULT_ANNUAL_RATE_PERCENT)));
+                const metrics = calculateFinancialMetrics(Math.max(0, Number(input.total_revenues || 0)), Math.max(0, Number(input.total_expenses || 0)), Math.max(0, Number(input.requested_amount || 0)), prevMonths, prevRate, Math.max(0, Number(input.existing_obligations || 0)));
                 return sendJson(res, { success: true, metrics });
             }
             const reqObj = authReqs.find(r => r.id === Number(input.funding_request_id));
             if (!reqObj) return sendJson(res, { success: false, message: 'طلب التمويل غير موجود أو غير مسند إليك.' }, 404);
+            if (['approved', 'conditional', 'rejected', 'cancelled'].includes(reqObj.status)) {
+                return sendJson(res, { success: false, message: 'لا يمكن تعديل التحليل المالي لطلب صدر بشأنه قرار نهائي أو تم إلغاؤه.' }, 422);
+            }
             const metrics = calculateFinancialMetrics(Number(input.total_revenues || 0), Number(input.total_expenses || 0), Number(reqObj.requested_amount), Number(reqObj.repayment_months), Number(input.assumed_annual_rate || DEFAULT_ANNUAL_RATE_PERCENT), Number(input.existing_obligations || 0));
             const existing = store.financial_analyses.find(a => a.funding_request_id === reqObj.id);
             const record = {
@@ -1486,17 +1659,31 @@ const server = http.createServer(async (req, res) => {
             if (!['admin', 'entity_rep'].includes(user.role)) return sendJson(res, { success: false, message: 'إصدار القرارات مقتصر على ممثل جهة التمويل أو المدير.' }, 403);
             const reqObj = authReqs.find(r => r.id === Number(input.funding_request_id));
             if (!reqObj) return sendJson(res, { success: false, message: 'طلب التمويل غير موجود أو غير تابع لجهتك.' }, 404);
-            const decision = input.decision;
+            if (reqObj.status === 'cancelled') return sendJson(res, { success: false, message: 'لا يمكن إصدار قرار تمويل على طلب ملغى.' }, 422);
+            const decision = String(input.decision || '');
+            if (!DECISION_LABELS[decision]) return sendJson(res, { success: false, message: 'نوع القرار غير صالح.' }, 422);
+            const approvedAmount = decision === 'rejected' ? 0 : Number(input.approved_amount || 0);
+            const approvedMonths = decision === 'rejected' ? 0 : Number(input.approved_months || 0);
+            const annualRate = decision === 'rejected' ? 0 : Number(input.annual_rate_percent || 0);
+            if (decision !== 'rejected') {
+                if (approvedAmount <= 0 || approvedAmount > 1000000000) return sendJson(res, { success: false, message: 'مبلغ التمويل المعتمد غير صالح.' }, 422);
+                if (approvedMonths < 1 || approvedMonths > 360) return sendJson(res, { success: false, message: 'مدة السداد المعتمدة يجب أن تكون بين 1 و 360 شهرًا.' }, 422);
+                if (annualRate < 0 || annualRate > 100) return sendJson(res, { success: false, message: 'معدل العائد السنوي يجب أن يكون بين 0% و 100%.' }, 422);
+            }
             const existing = store.financing_decisions.find(d => d.funding_request_id === reqObj.id);
+            const hasPaid = store.loan_repayments.some(lr => lr.funding_request_id === reqObj.id && (Number(lr.paid_amount) > 0 || ['paid', 'partial'].includes(lr.status)));
+            if (existing && hasPaid && (decision === 'rejected' || Number(existing.approved_amount) !== approvedAmount || Number(existing.approved_months) !== approvedMonths || Number(existing.annual_rate_percent) !== annualRate)) {
+                return sendJson(res, { success: false, message: 'لا يمكن تعديل الشروط المالية أو إلغاء القرار بعد بدء سداد الأقساط الفعلية.' }, 409);
+            }
             const rec = {
                 id: existing ? existing.id : nextId(store.financing_decisions),
                 funding_request_id: reqObj.id,
                 entity_rep_id: user.id,
                 financing_entity_id: reqObj.financing_entity_id,
                 decision,
-                approved_amount: decision === 'rejected' ? 0 : Number(input.approved_amount || 0),
-                approved_months: decision === 'rejected' ? 0 : Number(input.approved_months || 0),
-                annual_rate_percent: decision === 'rejected' ? 0 : Number(input.annual_rate_percent || 0),
+                approved_amount: approvedAmount,
+                approved_months: approvedMonths,
+                annual_rate_percent: annualRate,
                 decision_date: input.decision_date || new Date().toISOString().slice(0, 10),
                 decision_notes: String(input.decision_notes || ''),
                 conditions_text: input.conditions_text || null,
@@ -1507,8 +1694,15 @@ const server = http.createServer(async (req, res) => {
             if (decision === 'approved') {
                 const proj = store.projects.find(p => p.id === reqObj.project_id);
                 if (proj) proj.status = 'funded';
+            } else if (decision === 'rejected') {
+                const proj = store.projects.find(p => p.id === reqObj.project_id);
+                if (proj && proj.status === 'funded' && !store.funding_requests.some(r => r.project_id === proj.id && r.id !== reqObj.id && r.status === 'approved')) {
+                    proj.status = 'active';
+                }
+                if (!hasPaid) store.loan_repayments = store.loan_repayments.filter(lr => lr.funding_request_id !== reqObj.id);
             }
-            if (['approved', 'conditional'].includes(decision) && !store.loan_repayments.some(lr => lr.funding_request_id === reqObj.id)) {
+            if (['approved', 'conditional'].includes(decision) && !hasPaid) {
+                store.loan_repayments = store.loan_repayments.filter(lr => lr.funding_request_id !== reqObj.id);
                 generateRepaymentInstallments(store, reqObj, rec, user.id);
             }
             logActivity(store, user.id, 'إصدار_قرار_تمويل', 'financing_decisions', rec.id, `قرار ${decision} للطلب ${reqObj.request_code}`);
@@ -1518,7 +1712,8 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (pathname === '/api/reports.php') {
-            const type = parsed.query.type || 'projects';
+            const rawType = String(parsed.query.type || 'projects');
+            const type = ['projects', 'requests', 'analyses', 'decisions'].includes(rawType) ? rawType : 'decisions';
             const from = parsed.query.date_from || '';
             const to = parsed.query.date_to || '';
             const sector = parsed.query.sector || '';
@@ -1565,6 +1760,7 @@ const server = http.createServer(async (req, res) => {
                     const fr = store.funding_requests.find(r => r.id === d.funding_request_id);
                     if (!fr) return false;
                     if (user.role === 'project_owner' && fr.user_id !== user.id) return false;
+                    if (user.role === 'analyst' && fr.assigned_analyst_id !== user.id && fr.assigned_analyst_id !== null) return false;
                     if (user.role === 'entity_rep' && d.financing_entity_id !== user.financing_entity_id) return false;
                     return (!statusFilter || d.decision === statusFilter) && (!entityFilter || d.financing_entity_id === entityFilter) && (!from || d.decision_date >= from) && (!to || d.decision_date <= to);
                 }).reverse().map(d => {
@@ -1587,8 +1783,9 @@ const server = http.createServer(async (req, res) => {
             }
 
             if (parsed.query.export === 'csv') {
-                const csvLines = [headers, ...rows].map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(','));
+                const csvLines = [headers, ...rows].map(r => r.map(c => `"${sanitizeCsvCell(c).replace(/"/g, '""')}"`).join(','));
                 res.writeHead(200, {
+                    ...SECURITY_HEADERS,
                     'Content-Type': 'text/csv; charset=UTF-8',
                     'Content-Disposition': `attachment; filename="report_${type}.csv"`,
                 });
@@ -1624,7 +1821,9 @@ const server = http.createServer(async (req, res) => {
                 const rv = store.revenues.find(r => r.id === id);
                 if (!rv) return sendJson(res, { success: false, message: 'الإيراد غير موجود.' }, 404);
                 if (user.role === 'project_owner' && !canAccessProject(store, rv.project_id, user)) return sendJson(res, { success: false, message: 'غير مصرح.' }, 403);
-                rv.project_id = Number(input.project_id || rv.project_id);
+                const newProjId = Number(input.project_id || rv.project_id);
+                if (user.role === 'project_owner' && !canAccessProject(store, newProjId, user)) return sendJson(res, { success: false, message: 'غير مصرح لك بربط الإيراد بمشروع لا تملكه.' }, 403);
+                rv.project_id = newProjId;
                 rv.revenue_source = String(input.revenue_source || rv.revenue_source);
                 rv.amount = Number(input.amount || rv.amount);
                 rv.revenue_date = String(input.revenue_date || rv.revenue_date);
@@ -1680,12 +1879,14 @@ const server = http.createServer(async (req, res) => {
                     const curr = String(input.current_password || '');
                     const nw = String(input.new_password || '');
                     if (!verifyPassword(curr, dbUser.password_hash)) return sendJson(res, { success: false, message: 'كلمة المرور الحالية غير صحيحة.' }, 422);
-                    if (nw.length < 6) return sendJson(res, { success: false, message: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.' }, 422);
+                    const pwErr = validateStrongPassword(nw);
+                    if (pwErr) return sendJson(res, { success: false, message: pwErr }, 422);
                     if (nw !== String(input.confirm_password || '')) return sendJson(res, { success: false, message: 'كلمتا المرور الجديدتان غير متطابقتين.' }, 422);
                     dbUser.password_hash = hashPassword(nw);
+                    rotateSession(req, res, session, user.id);
                     logActivity(store, user.id, 'تغيير_كلمة_المرور', 'users', user.id, 'تحديث كلمة المرور');
                     saveStore(store);
-                    return sendJson(res, { success: true, message: 'تم تغيير كلمة المرور بنجاح.' });
+                    return sendJson(res, { success: true, message: 'تم تغيير كلمة المرور بنجاح.', csrf_token: session.data.csrf });
                 }
                 if (!input.full_name || !input.phone) return sendJson(res, { success: false, message: 'الاسم الكامل ورقم الهاتف مطلوبان.' }, 422);
                 dbUser.full_name = String(input.full_name).trim();
@@ -1722,7 +1923,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (pathname === '/api/attachments.php') {
-            const uploadDir = path.join(ROOT, 'uploads', 'requests');
+            const uploadDir = path.join(UPLOAD_ROOT, 'requests');
             if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
             const authReqs = getAuthorizedRequests(store, user);
 
@@ -1730,15 +1931,18 @@ const server = http.createServer(async (req, res) => {
                 if (parsed.query.download) {
                     const att = store.request_attachments.find(a => a.id === Number(parsed.query.download));
                     if (!att || !authReqs.some(r => r.id === att.funding_request_id)) {
-                        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+                        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
                         return res.end('غير مصرح بالوصول لهذا الملف.');
                     }
                     const filePath = path.join(uploadDir, path.basename(att.stored_name));
                     if (!fs.existsSync(filePath)) {
-                        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+                        res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
                         return res.end('الملف غير موجود.');
                     }
                     res.writeHead(200, {
+                        'X-Content-Type-Options': 'nosniff',
+                        'Content-Security-Policy': "default-src 'none'; sandbox",
+                        'Cache-Control': 'private, no-store',
                         'Content-Type': att.mime_type,
                         'Content-Disposition': `attachment; filename="${encodeURIComponent(att.original_name)}"`,
                     });
@@ -1765,11 +1969,11 @@ const server = http.createServer(async (req, res) => {
                 const buf = Buffer.from(b64, 'base64');
                 if (!buf.length || buf.length > 5 * 1024 * 1024) return sendJson(res, { success: false, message: 'حجم الملف غير صالح أو يتجاوز 5 ميجابايت.' }, 422);
                 const ext = path.extname(originalName).replace('.', '').toLowerCase();
-                const allowed = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
-                if (!allowed[ext]) return sendJson(res, { success: false, message: 'أنواع الملفات المسموحة فقط: PDF, PNG, JPG, WEBP.' }, 422);
+                const verifiedMime = validateUploadBuffer(buf, ext);
+                if (!verifiedMime) return sendJson(res, { success: false, message: 'محتوى الملف لا يطابق الأنواع المسموحة فقط: PDF, PNG, JPG, WEBP.' }, 422);
                 const storedName = `req_${reqObj.id}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
                 fs.writeFileSync(path.join(uploadDir, storedName), buf);
-                const att = { id: nextId(store.request_attachments), funding_request_id: reqObj.id, uploaded_by: user.id, title, original_name: originalName, stored_name: storedName, mime_type: allowed[ext], file_size: buf.length, created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') };
+                const att = { id: nextId(store.request_attachments), funding_request_id: reqObj.id, uploaded_by: user.id, title, original_name: originalName, stored_name: storedName, mime_type: verifiedMime, file_size: buf.length, created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') };
                 store.request_attachments.push(att);
                 logActivity(store, user.id, 'رفع_مستند', 'request_attachments', att.id, `رفع مستند ${title}`);
                 saveStore(store);
@@ -1790,8 +1994,8 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (pathname === '/api/kyc.php') {
-            const kycDir = path.join(ROOT, 'uploads', 'kyc');
-            const kybDir = path.join(ROOT, 'uploads', 'kyb');
+            const kycDir = path.join(UPLOAD_ROOT, 'kyc');
+            const kybDir = path.join(UPLOAD_ROOT, 'kyb');
             if (!fs.existsSync(kycDir)) fs.mkdirSync(kycDir, { recursive: true });
             if (!fs.existsSync(kybDir)) fs.mkdirSync(kybDir, { recursive: true });
 
@@ -1801,7 +2005,7 @@ const server = http.createServer(async (req, res) => {
                 const buf = Buffer.from(cleanB64, 'base64');
                 if (!buf.length || buf.length > 5 * 1024 * 1024) throw new Error('حجم الملف غير صالح أو يتجاوز 5 ميجابايت.');
                 const ext = path.extname(origName).replace('.', '').toLowerCase();
-                if (!['pdf', 'png', 'jpg', 'jpeg', 'webp'].includes(ext)) throw new Error('أنواع الملفات المسموحة فقط: PDF, PNG, JPG, WEBP.');
+                if (!validateUploadBuffer(buf, ext)) throw new Error('محتوى الملف لا يطابق الأنواع المسموحة (PDF, PNG, JPG, WEBP).');
                 const stored = `${prefix}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
                 fs.writeFileSync(path.join(dir, stored), buf);
                 return stored;
@@ -1817,8 +2021,7 @@ const server = http.createServer(async (req, res) => {
                     if (kycCols[docType]) {
                         const rec = store.customer_kyc.find(k => k.id === recId);
                         if (!rec || !rec[kycCols[docType]]) { res.writeHead(404); return res.end('Not found'); }
-                        const auth = user.role === 'admin' || user.role === 'analyst' || rec.user_id === user.id || (user.role === 'entity_rep' && store.funding_requests.some(fr => fr.user_id === rec.user_id && fr.financing_entity_id === user.financing_entity_id));
-                        if (!auth) { res.writeHead(403); return res.end('Forbidden'); }
+                        if (!canAccessKycUser(store, rec.user_id, user)) { res.writeHead(403); return res.end('Forbidden'); }
                         filePath = path.join(kycDir, path.basename(rec[kycCols[docType]]));
                     } else if (kybCols[docType]) {
                         const rec = store.project_legal_docs.find(d => d.id === recId);
@@ -1833,7 +2036,13 @@ const server = http.createServer(async (req, res) => {
                     saveStore(store);
                     const ext = path.extname(filePath).toLowerCase().replace('.', '');
                     const mimes = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
-                    res.writeHead(200, { 'Content-Type': mimes[ext] || 'application/octet-stream', 'Content-Disposition': `attachment; filename="${path.basename(filePath)}"` });
+                    res.writeHead(200, {
+                        'X-Content-Type-Options': 'nosniff',
+                        'Content-Security-Policy': "default-src 'none'; sandbox",
+                        'Cache-Control': 'private, no-store',
+                        'Content-Type': mimes[ext] || 'application/octet-stream',
+                        'Content-Disposition': `attachment; filename="${path.basename(filePath)}"`,
+                    });
                     return fs.createReadStream(filePath).pipe(res);
                 }
 
@@ -1956,6 +2165,7 @@ const server = http.createServer(async (req, res) => {
                 if (input.action === 'review_kyc') {
                     const rec = store.customer_kyc.find(k => k.id === Number(input.id));
                     if (!rec) return sendJson(res, { success: false, message: 'السجل غير موجود.' }, 404);
+                    if (!canAccessKycUser(store, rec.user_id, user)) return sendJson(res, { success: false, message: 'غير مصرح لك بمراجعة ملف عميل خارج نطاق صلاحياتك.' }, 403);
                     rec.verification_status = status;
                     rec.reviewer_notes = input.reviewer_notes || null;
                     rec.reviewed_by = user.id;
@@ -1965,6 +2175,7 @@ const server = http.createServer(async (req, res) => {
                 }
                 const rec = store.project_legal_docs.find(d => d.id === Number(input.id));
                 if (!rec) return sendJson(res, { success: false, message: 'السجل غير موجود.' }, 404);
+                if (!canAccessProject(store, rec.project_id, user)) return sendJson(res, { success: false, message: 'غير مصرح لك بمراجعة مستندات مشروع خارج نطاق صلاحياتك.' }, 403);
                 rec.verification_status = status;
                 rec.reviewer_notes = input.reviewer_notes || null;
                 rec.reviewed_by = user.id;
@@ -2087,22 +2298,30 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 3. صفحات الدخول والتسجيل والصفحة الرئيسية
-    if (pathname === '/index.php') return sendHtml(res, renderIndexPage(user));
-    if (pathname === '/logout.php') { session.data.userId = null; return redirect(res, 'login.php'); }
+    if (pathname === '/index.php') return sendHtml(res, renderIndexPage(user, session.data.csrf));
+    if (pathname === '/logout.php') {
+        if (method !== 'POST' || !input.csrf_token || input.csrf_token !== session.data.csrf) {
+            return redirect(res, user ? 'dashboard.php' : 'login.php');
+        }
+        sessions.delete(session.sid);
+        return redirect(res, 'login.php');
+    }
     if (pathname === '/setup.php') {
         const alreadyInitialized = store.users.length > 0;
+        const isLocal = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === '::ffff:127.0.0.1';
         if (alreadyInitialized && (!user || user.role !== 'admin')) {
-            res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
-            return res.end('<html lang="ar" dir="rtl"><body style="font-family:Cairo,sans-serif;padding:40px;text-align:center;"><h2>صفحة التهيئة مقفلة للأمان</h2><p>النظام مُهيأ بالفعل. لإعادة ضبط قاعدة البيانات يجب تسجيل الدخول بحساب مدير النظام (Admin).</p><a href="login.php">تسجيل الدخول</a></body></html>');
+            return sendHtml(res, '<html lang="ar" dir="rtl"><body style="font-family:Cairo,sans-serif;padding:40px;text-align:center;"><h2>صفحة التهيئة مقفلة للأمان</h2><p>النظام مُهيأ بالفعل. لإعادة ضبط قاعدة البيانات يجب تسجيل الدخول بحساب مدير النظام (Admin).</p><a href="login.php">تسجيل الدخول</a></body></html>', 403);
+        }
+        if (!alreadyInitialized && APP_ENV !== 'local' && !isLocal) {
+            return sendHtml(res, renderForbiddenPage(), 403);
         }
         if (method === 'POST') {
             const token = input.csrf_token || '';
-            if (alreadyInitialized && (!token || token !== session.data.csrf)) {
-                res.writeHead(419, { 'Content-Type': 'text/plain; charset=utf-8' });
-                return res.end('رمز الأمان CSRF غير صالح.');
+            if (!token || token !== session.data.csrf) {
+                return sendHtml(res, 'رمز الأمان CSRF غير صالح.', 419);
             }
             saveStore(createInitialStore());
-            return sendHtml(res, renderSetupPage('تمت إعادة ضبط وتهيئة البيانات التجريبية بنجاح! كلمة المرور التجريبية الموحدة: Tamweel@2026', session.data.csrf));
+            return sendHtml(res, renderSetupPage('تمت إعادة ضبط وتهيئة البيانات التجريبية بنجاح!', session.data.csrf));
         }
         return sendHtml(res, renderSetupPage(null, session.data.csrf));
     }
@@ -2111,12 +2330,15 @@ const server = http.createServer(async (req, res) => {
         if (method === 'POST') {
             if (input.csrf_token !== session.data.csrf) return sendHtml(res, renderLoginPage(session.data.csrf, 'انتهت صلاحية الجلسة، يرجى المحاولة مجددًا.'));
             const email = String(input.email || '').trim().toLowerCase();
+            if (!checkRateLimit('login_ip', clientIp, 20, 15 * 60 * 1000) || !checkRateLimit('login_email', email, 10, 15 * 60 * 1000)) {
+                return sendHtml(res, renderLoginPage(session.data.csrf, 'تم تجاوز عدد محاولات الدخول المسموح بها. يرجى المحاولة بعد 15 دقيقة.', email), 429);
+            }
             const found = store.users.find(u => u.email === email);
             if (!found || !verifyPassword(String(input.password || ''), found.password_hash)) {
                 return sendHtml(res, renderLoginPage(session.data.csrf, 'بيانات الدخول غير صحيحة.', email));
             }
             if (found.status !== 'active') return sendHtml(res, renderLoginPage(session.data.csrf, 'هذا الحساب معطل حاليًا.', email));
-            session.data.userId = found.id;
+            rotateSession(req, res, session, found.id);
             logActivity(store, found.id, 'تسجيل_دخول', 'users', found.id, 'تسجيل دخول ناجح');
             saveStore(store);
             return redirect(res, 'dashboard.php');
@@ -2125,35 +2347,55 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/forgot_password.php') {
         if (user) return redirect(res, 'dashboard.php');
-        const tok = String(parsed.query.token || input.token || '').trim();
+        if (method === 'GET' && parsed.query.token) {
+            session.data.pendingResetToken = String(parsed.query.token).trim();
+            return redirect(res, 'forgot_password.php');
+        }
+        const tok = String(session.data.pendingResetToken || input.token || '').trim();
         if (method === 'POST') {
             if (input.csrf_token !== session.data.csrf) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, 'انتهت صلاحية الجلسة.'));
+            if (!checkRateLimit('forgot_ip', clientIp, 10, 15 * 60 * 1000)) {
+                return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, 'تم تجاوز الحد المسموح لمحاولات استعادة كلمة المرور.'), 429);
+            }
             if (tok) {
                 const np = String(input.new_password || '');
-                if (np.length < 6) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, 'كلمة المرور يجب أن لا تقل عن 6 أحرف.'));
+                const pwErr = validateStrongPassword(np);
+                if (pwErr) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, pwErr));
                 if (np !== String(input.confirm_password || '')) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, 'كلمتا المرور غير متطابقتين.'));
                 const tHash = crypto.createHash('sha256').update(tok).digest('hex');
                 const rec = store.password_resets.find(r => r.token_hash === tHash && !r.used_at && r.expires_at > Date.now());
-                if (!rec) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok, 'رابط إعادة التعيين غير صالح أو منتهي الصلاحية.'));
+                if (!rec) {
+                    delete session.data.pendingResetToken;
+                    return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', 'رابط إعادة التعيين غير صالح أو منتهي الصلاحية.'));
+                }
                 const targetU = store.users.find(u => u.id === rec.user_id);
                 if (targetU) targetU.password_hash = hashPassword(np);
-                rec.used_at = Date.now();
+                store.password_resets.filter(r => r.user_id === rec.user_id && !r.used_at).forEach(r => { r.used_at = Date.now(); });
+                delete session.data.pendingResetToken;
+                rotateSession(req, res, session, null);
                 logActivity(store, rec.user_id, 'إعادة_تعيين_كلمة_المرور', 'users', rec.user_id, 'إعادة تعيين كلمة المرور');
                 saveStore(store);
                 return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', null, 'تم تحديث كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول.'));
             }
             const email = String(input.email || '').trim().toLowerCase();
             if (!email.includes('@')) return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', 'يرجى إدخال بريد إلكتروني صحيح.'));
+            if (!checkRateLimit('forgot_email', email, 5, 15 * 60 * 1000)) {
+                return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', 'تم تجاوز الحد المسموح لهذا البريد. يرجى المحاولة لاحقًا.'), 429);
+            }
             const found = store.users.find(u => u.email === email && u.status === 'active');
             let link = null;
             if (found) {
-                const rawTok = crypto.randomBytes(24).toString('hex');
+                store.password_resets.filter(r => r.user_id === found.id && !r.used_at).forEach(r => { r.used_at = Date.now(); });
+                const rawTok = crypto.randomBytes(32).toString('hex');
                 const tHash = crypto.createHash('sha256').update(rawTok).digest('hex');
                 store.password_resets.push({ id: nextId(store.password_resets), user_id: found.id, token_hash: tHash, expires_at: Date.now() + 15 * 60 * 1000, used_at: null });
                 saveStore(store);
-                link = 'forgot_password.php?token=' + encodeURIComponent(rawTok);
+                const isLocal = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === '::ffff:127.0.0.1';
+                if (APP_ENV === 'local' && APP_DEMO_MODE && isLocal) {
+                    link = 'forgot_password.php?token=' + encodeURIComponent(rawTok);
+                }
             }
-            return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', null, 'إذا كان البريد الإلكتروني مسجلًا ونشطًا، فقد تم إنشاء رابط إعادة التعيين (صالح لمدة 15 دقيقة).', link));
+            return sendHtml(res, renderForgotPasswordPage(session.data.csrf, '', null, 'إذا كان البريد الإلكتروني مسجلًا ونشطًا، فسيتم إرسال تعليمات إعادة التعيين إليه (صالح لمدة 15 دقيقة).', link));
         }
         return sendHtml(res, renderForgotPasswordPage(session.data.csrf, tok));
     }
@@ -2161,14 +2403,18 @@ const server = http.createServer(async (req, res) => {
         if (user) return redirect(res, 'dashboard.php');
         if (method === 'POST') {
             if (input.csrf_token !== session.data.csrf) return sendHtml(res, renderRegisterPage(session.data.csrf, 'رمز الأمان غير صالح.', input));
+            if (!checkRateLimit('register_ip', clientIp, 5, 15 * 60 * 1000)) {
+                return sendHtml(res, renderRegisterPage(session.data.csrf, 'تم تجاوز الحد المسموح لإنشاء الحسابات مؤقتًا.', input), 429);
+            }
             const email = String(input.email || '').trim().toLowerCase();
             if (!input.full_name || !email.includes('@') || !input.phone) return sendHtml(res, renderRegisterPage(session.data.csrf, 'يرجى استيفاء الاسم والبريد الإلكتروني ورقم الهاتف.', input));
-            if (String(input.password || '').length < 6) return sendHtml(res, renderRegisterPage(session.data.csrf, 'كلمة المرور يجب أن لا تقل عن 6 أحرف.', input));
+            const pwErr = validateStrongPassword(String(input.password || ''));
+            if (pwErr) return sendHtml(res, renderRegisterPage(session.data.csrf, pwErr, input));
             if (input.password !== input.confirm_password) return sendHtml(res, renderRegisterPage(session.data.csrf, 'كلمتا المرور غير متطابقتين.', input));
             if (store.users.some(u => u.email === email)) return sendHtml(res, renderRegisterPage(session.data.csrf, 'هذا البريد الإلكتروني مسجل مسبقًا.', input));
             const newUser = { id: nextId(store.users), full_name: String(input.full_name).trim(), email, phone: String(input.phone).trim(), password_hash: hashPassword(String(input.password)), role: 'project_owner', financing_entity_id: null, job_title: null, national_id: input.national_id || null, city: input.city || null, status: 'active', created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') };
             store.users.push(newUser);
-            session.data.userId = newUser.id;
+            rotateSession(req, res, session, newUser.id);
             logActivity(store, newUser.id, 'تسجيل_حساب_جديد', 'users', newUser.id, 'تسجيل صاحب مشروع جديد');
             saveStore(store);
             return redirect(res, 'dashboard.php');

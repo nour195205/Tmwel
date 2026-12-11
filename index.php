@@ -7,12 +7,14 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 $user = current_user();
+$csrf = get_csrf_token();
 ?>
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="<?= e($csrf) ?>">
     <title><?= e(APP_NAME) ?></title>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="assets/css/app.css">
@@ -232,10 +234,22 @@ $user = current_user();
         document.getElementById('contactForm').addEventListener('submit', async (e) => {
             e.preventDefault();
             const fb = document.getElementById('contactFeedback');
+            const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+            const showMsg = (text, cls) => {
+                fb.textContent = '';
+                const box = document.createElement('div');
+                box.className = 'alert ' + cls;
+                box.textContent = text;
+                fb.appendChild(box);
+            };
             try {
                 const res = await fetch('api/contact.php', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'X-CSRF-TOKEN': csrf,
+                    },
                     body: JSON.stringify({
                         name: document.getElementById('cntName').value,
                         email: document.getElementById('cntEmail').value,
@@ -246,10 +260,10 @@ $user = current_user();
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || 'تعذر إرسال الرسالة');
-                fb.innerHTML = `<div class="alert alert-success">${data.message}</div>`;
+                showMsg(data.message, 'alert-success');
                 document.getElementById('contactForm').reset();
             } catch (err) {
-                fb.innerHTML = `<div class="alert alert-danger">${err.message}</div>`;
+                showMsg(err.message, 'alert-danger');
             }
         });
     </script>

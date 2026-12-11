@@ -5,6 +5,9 @@ Thumbs.db
 *.tmp
 
 # Runtime local data & user uploads (keep .htaccess and demo files)
+config/env.php
+deploy/
+uploads/.ratelimit/
 database/local_store.json
 uploads/requests/*
 uploads/kyc/*

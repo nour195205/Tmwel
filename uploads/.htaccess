@@ -1,11 +1,9 @@
-# منع تنفيذ أي ملفات برمجية داخل مجلد المرفقات على خوادم Apache
-Options -ExecCGI -Indexes
-<IfModule mod_php.c>
-    php_flag engine off
-</IfModule>
-<IfModule mod_php8.c>
-    php_flag engine off
-</IfModule>
-<FilesMatch "\.(php|phtml|phar|pl|py|jsp|asp|aspx|sh|cgi|exe)$">
+# منع أي وصول مباشر عبر HTTP إلى الملفات المرفوعة (متوافق مع Apache و InfinityFree)
+Options -Indexes
+<IfModule mod_authz_core.c>
     Require all denied
-</FilesMatch>
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>

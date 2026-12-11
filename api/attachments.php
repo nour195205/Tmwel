@@ -12,10 +12,10 @@ require_api_csrf();
 
 $user = require_api_auth();
 $pdo = get_db();
-$uploadDir = __DIR__ . '/../uploads/requests';
+$uploadDir = UPLOAD_BASE_DIR . '/requests';
 
 if (!is_dir($uploadDir)) {
-    mkdir($uploadDir, 0755, true);
+    mkdir($uploadDir, 0750, true);
 }
 
 if ($method === 'GET') {
@@ -28,14 +28,12 @@ if ($method === 'GET') {
             http_response_code(403);
             exit('غير مصرح بالوصول لهذا الملف.');
         }
-        $filePath = $uploadDir . '/' . basename($att['stored_name']);
-        if (!is_file($filePath)) {
+        $filePath = resolve_safe_upload_path($uploadDir, (string)$att['stored_name']);
+        if ($filePath === null || !is_file($filePath)) {
             http_response_code(404);
             exit('الملف غير موجود.');
         }
-        header('Content-Type: ' . $att['mime_type']);
-        header('Content-Disposition: attachment; filename="' . rawurlencode($att['original_name']) . '"');
-        header('Content-Length: ' . filesize($filePath));
+        send_secure_download_headers((string)$att['mime_type'], (string)$att['original_name'], (int)filesize($filePath));
         readfile($filePath);
         exit;
     }
@@ -90,25 +88,19 @@ if ($method === 'POST') {
     }
 
     $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-    $allowedExt = [
-        'pdf'  => 'application/pdf',
-        'png'  => 'image/png',
-        'jpg'  => 'image/jpeg',
-        'jpeg' => 'image/jpeg',
-        'webp' => 'image/webp',
-    ];
-    if (!isset($allowedExt[$ext])) {
-        json_response(['success' => false, 'message' => 'أنواع الملفات المسموحة فقط: PDF, PNG, JPG, WEBP.'], 422);
+    $verifiedMime = validate_upload_binary($binary, $ext);
+    if ($verifiedMime === null) {
+        json_response(['success' => false, 'message' => 'محتوى الملف لا يطابق الأنواع المسموحة فقط: PDF, PNG, JPG, WEBP.'], 422);
     }
 
     $storedName = sprintf('req_%d_%s.%s', $requestId, bin2hex(random_bytes(8)), $ext);
-    file_put_contents($uploadDir . '/' . $storedName, $binary);
+    file_put_contents($uploadDir . DIRECTORY_SEPARATOR . $storedName, $binary);
 
     $stmt = $pdo->prepare(
         'INSERT INTO request_attachments (funding_request_id, uploaded_by, title, original_name, stored_name, mime_type, file_size)
          VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
-    $stmt->execute([$requestId, (int)$user['id'], $title, $originalName, $storedName, $allowedExt[$ext], strlen($binary)]);
+    $stmt->execute([$requestId, (int)$user['id'], $title, $originalName, $storedName, $verifiedMime, strlen($binary)]);
     $attId = (int)$pdo->lastInsertId();
 
     log_activity($pdo, (int)$user['id'], 'رفع_مستند', 'request_attachments', $attId, "رفع مستند {$title} للطلب {$req['request_code']}");
@@ -127,8 +119,8 @@ if ($method === 'DELETE') {
         json_response(['success' => false, 'message' => 'يمكن حذف المرفق بواسطة رافع الملف أو مدير النظام فقط.'], 403);
     }
 
-    $filePath = $uploadDir . '/' . basename($att['stored_name']);
-    if (is_file($filePath)) {
+    $filePath = resolve_safe_upload_path($uploadDir, (string)$att['stored_name']);
+    if ($filePath !== null && is_file($filePath)) {
         @unlink($filePath);
     }
     $pdo->prepare('DELETE FROM request_attachments WHERE id = ?')->execute([$id]);

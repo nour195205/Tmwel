@@ -16,7 +16,13 @@ if ($method === 'GET') {
     $mode = $_GET['mode'] ?? 'all';
     if ($mode === 'owners') {
         $user = require_api_auth(['admin', 'analyst']);
-        $stmt = $pdo->query(
+        $ownerWhere = "u.role = 'project_owner'";
+        $ownerParams = [];
+        if ($user['role'] === 'analyst') {
+            $ownerWhere .= ' AND u.id IN (SELECT fr2.user_id FROM funding_requests fr2 WHERE fr2.assigned_analyst_id = ? OR fr2.assigned_analyst_id IS NULL)';
+            $ownerParams[] = (int)$user['id'];
+        }
+        $stmt = $pdo->prepare(
             "SELECT u.id, u.full_name, u.email, u.phone, u.city, u.national_id, u.job_title, u.status, u.created_at,
                     COUNT(DISTINCT p.id) AS projects_count,
                     COALESCE(SUM(p.capital), 0) AS total_capital,
@@ -24,13 +30,21 @@ if ($method === 'GET') {
              FROM users u
              LEFT JOIN projects p ON p.user_id = u.id
              LEFT JOIN funding_requests fr ON fr.user_id = u.id
-             WHERE u.role = 'project_owner'
+             WHERE $ownerWhere
              GROUP BY u.id
              ORDER BY u.id DESC"
         );
+        $stmt->execute($ownerParams);
+        $owners = $stmt->fetchAll();
+        if ($user['role'] !== 'admin') {
+            foreach ($owners as &$o) {
+                $o['national_id'] = mask_sensitive_value($o['national_id']);
+            }
+            unset($o);
+        }
         json_response([
             'success' => true,
-            'owners'  => $stmt->fetchAll(),
+            'owners'  => $owners,
         ]);
     }
 
@@ -76,8 +90,9 @@ if ($method === 'POST') {
     if (!in_array($role, $allowedRoles, true)) {
         json_response(['success' => false, 'message' => 'الدور الوظيفي المحدد غير صالح.'], 422);
     }
-    if (mb_strlen($password) < 6) {
-        json_response(['success' => false, 'message' => 'كلمة المرور يجب أن لا تقل عن 6 أحرف.'], 422);
+    $passErr = validate_strong_password($password);
+    if ($passErr !== null) {
+        json_response(['success' => false, 'message' => $passErr], 422);
     }
     if ($role === 'entity_rep' && !$entityId) {
         json_response(['success' => false, 'message' => 'يجب تحديد جهة التمويل لممثل جهة التمويل.'], 422);
@@ -152,8 +167,9 @@ if ($method === 'PUT') {
     }
 
     if ($password !== '') {
-        if (mb_strlen($password) < 6) {
-            json_response(['success' => false, 'message' => 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'], 422);
+        $passErr = validate_strong_password($password);
+        if ($passErr !== null) {
+            json_response(['success' => false, 'message' => $passErr], 422);
         }
         $hash = password_hash($password, PASSWORD_DEFAULT);
         $stmt = $pdo->prepare(

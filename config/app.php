@@ -6,22 +6,65 @@
 declare(strict_types=1);
 
 if (!defined('APP_NAME')) {
+    // تحميل إعدادات البيئة الإنتاجية/المحلية الخاصة بالخادم إن وُجدت (مستثناة من Git)
+    if (is_file(__DIR__ . '/env.php')) {
+        require_once __DIR__ . '/env.php';
+    }
+
     define('APP_NAME', 'نظام تحليل تمويل المشروعات الصغيرة وريادة الأعمال');
     define('APP_SHORT_NAME', 'تمويلك | التحليل المالي');
     define('APP_VERSION', '1.0.0');
     define('APP_CURRENCY', 'ج.م');
 
+    // بيئة التشغيل وإعدادات الأمان
+    if (!defined('APP_ENV')) {
+        define('APP_ENV', strtolower((string)(getenv('APP_ENV') ?: 'production')));
+    }
+    if (!defined('APP_DEMO_MODE')) {
+        define('APP_DEMO_MODE', filter_var(getenv('APP_DEMO_MODE') ?: 'false', FILTER_VALIDATE_BOOLEAN));
+    }
+
+    // إخفاء الأخطاء التفصيلية عن المتصفح في بيئة الإنتاج (ومنع كسر استجابات JSON على الاستضافات المشتركة)
+    if (APP_ENV !== 'local' && PHP_SAPI !== 'cli') {
+        @ini_set('display_errors', '0');
+        @ini_set('log_errors', '1');
+    }
+    if (!ini_get('date.timezone')) {
+        date_default_timezone_set('Africa/Cairo');
+    }
+
+    // مسار تخزين المرفقات (يُفضّل خارج مجلد الويب العام عبر متغير UPLOAD_DIR في Docker، ومحمي بـ .htaccess في الاستضافة المشتركة)
+    if (!defined('UPLOAD_BASE_DIR')) {
+        $envUploadDir = getenv('UPLOAD_DIR');
+        $uploadRoot = ($envUploadDir !== false && trim($envUploadDir) !== '')
+            ? $envUploadDir
+            : (dirname(__DIR__) . '/uploads');
+        define('UPLOAD_BASE_DIR', rtrim($uploadRoot, '/\\'));
+    }
+
     // الافتراض المالي الاسترشادي عند عدم تحديد معدل عائد في جهة التمويل
     define('DEFAULT_ANNUAL_RATE_PERCENT', 12.0);
     define('ANALYTICAL_DISCLAIMER', 'تنويه: جميع مؤشرات التحليل المالي والأقساط المتوقعة وتقييمات المخاطر هي مؤشرات استرشادية وتقديرية لدعم الدراسة فقط، ولا تُعد قرار تمويل رسميًا أو التزامًا تعاقديًا من جهة التمويل.');
 
-    // بيانات الاتصال الافتراضية بقاعدة البيانات (قابلة للتعديل عبر متغيرات البيئة أو Railway MYSQL*)
-    define('DB_HOST', getenv('DB_HOST') ?: (getenv('MYSQLHOST') ?: '127.0.0.1'));
-    define('DB_PORT', getenv('DB_PORT') ?: (getenv('MYSQLPORT') ?: '3306'));
-    define('DB_NAME', getenv('DB_NAME') ?: (getenv('MYSQLDATABASE') ?: 'tamweel_analytics'));
-    define('DB_USER', getenv('DB_USER') ?: (getenv('MYSQLUSER') ?: 'root'));
-    define('DB_PASS', getenv('DB_PASS') !== false ? getenv('DB_PASS') : (getenv('MYSQLPASSWORD') !== false ? getenv('MYSQLPASSWORD') : ''));
-    define('DB_CHARSET', 'utf8mb4');
+    // بيانات الاتصال الافتراضية بقاعدة البيانات (قابلة للتعديل عبر config/env.php أو متغيرات البيئة)
+    if (!defined('DB_HOST')) {
+        define('DB_HOST', getenv('DB_HOST') ?: (getenv('MYSQLHOST') ?: '127.0.0.1'));
+    }
+    if (!defined('DB_PORT')) {
+        define('DB_PORT', getenv('DB_PORT') ?: (getenv('MYSQLPORT') ?: '3306'));
+    }
+    if (!defined('DB_NAME')) {
+        define('DB_NAME', getenv('DB_NAME') ?: (getenv('MYSQLDATABASE') ?: 'tamweel_analytics'));
+    }
+    if (!defined('DB_USER')) {
+        define('DB_USER', getenv('DB_USER') ?: (getenv('MYSQLUSER') ?: 'root'));
+    }
+    if (!defined('DB_PASS')) {
+        define('DB_PASS', getenv('DB_PASS') !== false ? getenv('DB_PASS') : (getenv('MYSQLPASSWORD') !== false ? getenv('MYSQLPASSWORD') : ''));
+    }
+    if (!defined('DB_CHARSET')) {
+        define('DB_CHARSET', 'utf8mb4');
+    }
 }
 
 function get_role_labels(): array

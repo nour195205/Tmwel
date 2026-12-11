@@ -95,7 +95,10 @@ render_layout_start('لوحة التحكم الرئيسية', 'dashboard', $user
 
 <?php
 render_layout_end([
-    'https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js',
+    [
+        'src'       => 'https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js',
+        'integrity' => 'sha384-NrKB+u6Ts6AtkIhwPixiKTzgSKNblyhlk0Sohlgar9UHUBzai/sgnNNWWd291xqt',
+    ],
     'assets/js/dashboard.js',
 ]);
 ?>

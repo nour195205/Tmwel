@@ -48,8 +48,8 @@ function render_layout_start(string $pageTitle, string $activePage, array $user)
             'role' => $user['role'],
             'financing_entity_id' => $user['financing_entity_id'] ? (int)$user['financing_entity_id'] : null,
             'financing_entity_name' => $user['financing_entity_name'] ?? null,
-        ], JSON_UNESCAPED_UNICODE) ?>;
-        window.CSRF_TOKEN = <?= json_encode($csrf) ?>;
+        ], JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+        window.CSRF_TOKEN = <?= json_encode($csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
     </script>
 </head>
 <body class="app-body">
@@ -96,10 +96,13 @@ function render_layout_start(string $pageTitle, string $activePage, array $user)
                     <span class="nav-icon">🌐</span>
                     <span>الصفحة التعريفية</span>
                 </a>
-                <a href="logout.php" class="nav-link danger-link">
-                    <span class="nav-icon">🚪</span>
-                    <span>تسجيل الخروج</span>
-                </a>
+                <form method="post" action="logout.php" style="margin:0;">
+                    <input type="hidden" name="csrf_token" value="<?= e($csrf) ?>">
+                    <button type="submit" class="nav-link danger-link" style="width:100%;background:none;border:none;cursor:pointer;text-align:right;font:inherit;">
+                        <span class="nav-icon">🚪</span>
+                        <span>تسجيل الخروج</span>
+                    </button>
+                </form>
             </div>
         </aside>
 
@@ -132,7 +135,10 @@ function render_layout_start(string $pageTitle, string $activePage, array $user)
                         </div>
                     </div>
                     <a href="requests.php" class="btn btn-sm btn-outline">طلبات التمويل</a>
-                    <a href="logout.php" class="btn btn-sm btn-danger-outline">خروج</a>
+                    <form method="post" action="logout.php" style="display:inline;margin:0;">
+                        <input type="hidden" name="csrf_token" value="<?= e($csrf) ?>">
+                        <button type="submit" class="btn btn-sm btn-danger-outline">خروج</button>
+                    </form>
                 </div>
             </header>
 
@@ -154,7 +160,11 @@ function render_layout_end(array $extraScripts = []): void
 
     <script src="assets/js/app.js"></script>
     <?php foreach ($extraScripts as $script): ?>
-        <script src="<?= e($script) ?>"></script>
+        <?php if (is_array($script)): ?>
+            <script src="<?= e($script['src']) ?>"<?php if (!empty($script['integrity'])): ?> integrity="<?= e($script['integrity']) ?>" crossorigin="anonymous"<?php endif; ?>></script>
+        <?php else: ?>
+            <script src="<?= e($script) ?>"></script>
+        <?php endif; ?>
     <?php endforeach; ?>
 </body>
 </html>

@@ -284,14 +284,15 @@ if ($export === 'excel') {
 
 if ($export === 'csv') {
     log_activity($pdo, (int)$user['id'], 'تصدير_تقرير', 'reports', null, "تصدير تقرير {$type} بصيغة Excel/CSV");
+    header('X-Content-Type-Options: nosniff');
     header('Content-Type: text/csv; charset=UTF-8');
     header('Content-Disposition: attachment; filename="report_' . $type . '_' . date('Ymd_His') . '.csv"');
     $out = fopen('php://output', 'w');
     // UTF-8 BOM لفتح النص العربي بشكل سليم في Excel
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, $headers);
+    fputcsv($out, array_map('sanitize_csv_cell', $headers));
     foreach ($rows as $row) {
-        fputcsv($out, $row);
+        fputcsv($out, array_map('sanitize_csv_cell', $row));
     }
     fclose($out);
     exit;

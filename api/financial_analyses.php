@@ -92,9 +92,13 @@ if ($method === 'POST' && ($input['action'] ?? '') === 'preview') {
     $revenues = parse_decimal($input['total_revenues'] ?? 0);
     $expenses = parse_decimal($input['total_expenses'] ?? 0);
     $amount = parse_decimal($input['requested_amount'] ?? 0);
-    $months = max(1, (int)($input['repayment_months'] ?? 12));
+    $months = min(360, max(1, (int)($input['repayment_months'] ?? 12)));
     $annualRate = parse_decimal($input['assumed_annual_rate'] ?? DEFAULT_ANNUAL_RATE_PERCENT);
     $obligations = parse_decimal($input['existing_obligations'] ?? 0);
+
+    if ($revenues < 0 || $expenses < 0 || $amount < 0 || $obligations < 0 || $annualRate < 0 || $annualRate > 100) {
+        json_response(['success' => false, 'message' => 'القيم المالية المدخلة للمعاينة غير صالحة.'], 422);
+    }
 
     $metrics = calculate_financial_metrics($revenues, $expenses, $amount, $months, $annualRate, $obligations);
     json_response(['success' => true, 'metrics' => $metrics]);
@@ -106,6 +110,9 @@ if ($method === 'POST' || $method === 'PUT') {
     if (!$req) {
         json_response(['success' => false, 'message' => 'طلب التمويل غير موجود أو غير مسند إليك.'], 404);
     }
+    if (in_array($req['status'], ['approved', 'conditional', 'rejected', 'cancelled'], true)) {
+        json_response(['success' => false, 'message' => 'لا يمكن تعديل التحليل المالي لطلب صدر بشأنه قرار نهائي أو تم إلغاؤه.'], 422);
+    }
 
     $totalRevenues = parse_decimal($input['total_revenues'] ?? $req['project_revenues']);
     $totalExpenses = parse_decimal($input['total_expenses'] ?? $req['project_costs']);
@@ -115,8 +122,8 @@ if ($method === 'POST' || $method === 'PUT') {
     $analystNotes = clean_string($input['analyst_notes'] ?? '', 3000);
     $visibleToOwner = !empty($input['visible_to_owner']) ? 1 : 0;
 
-    if ($totalRevenues < 0 || $totalExpenses < 0 || $existingObligations < 0 || $annualRate < 0) {
-        json_response(['success' => false, 'message' => 'القيم المالية المدخلة لا يمكن أن تكون سالبة.'], 422);
+    if ($totalRevenues < 0 || $totalExpenses < 0 || $existingObligations < 0 || $annualRate < 0 || $annualRate > 100) {
+        json_response(['success' => false, 'message' => 'القيم المالية المدخلة غير صالحة (يجب أن تكون غير سالبة ومعدل العائد بين 0% و 100%).'], 422);
     }
     if ($analystNotes === '') {
         json_response(['success' => false, 'message' => 'يرجى كتابة توصية وملاحظات المحلل المالي.'], 422);

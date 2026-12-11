@@ -7,14 +7,47 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/functions.php';
 
+function is_https_request(): bool
+{
+    return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
+        || str_contains(strtolower((string)($_SERVER['HTTP_CF_VISITOR'] ?? '')), '"https"');
+}
+
+function send_security_headers(): void
+{
+    if (PHP_SAPI === 'cli' || headers_sent()) {
+        return;
+    }
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+    header('Permissions-Policy: geolocation=(), microphone=(), camera=()');
+    header(
+        "Content-Security-Policy: default-src 'self'; "
+        . "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        . "font-src 'self' https://fonts.gstatic.com data:; "
+        . "img-src 'self' data: blob:; "
+        . "connect-src 'self'; "
+        . "frame-ancestors 'none'; "
+        . "base-uri 'self'; "
+        . "form-action 'self'"
+    );
+    if (is_https_request()) {
+        header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+    }
+}
+
+send_security_headers();
+
 function start_secure_session(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
     }
 
-    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+    $isHttps = is_https_request();
     ini_set('session.use_only_cookies', '1');
     ini_set('session.use_strict_mode', '1');
 
@@ -122,9 +155,7 @@ function login_user(array $user): void
     $_SESSION['user_id'] = (int)$user['id'];
     $_SESSION['user_role'] = $user['role'];
     $_SESSION['user_name'] = $user['full_name'];
-    if (empty($_SESSION['csrf_token'])) {
-        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
-    }
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
 
 function logout_user(): void
@@ -183,6 +214,39 @@ function require_api_auth(?array $allowedRoles = null): array
         ], 403);
     }
     return $user;
+}
+
+/**
+ * التحقق من صلاحية الوصول لملف KYC لمستخدم معين على مستوى الصفوف
+ */
+function can_access_kyc_user(PDO $pdo, int $targetUserId, array $user): bool
+{
+    $role = $user['role'];
+    if ($role === 'admin') {
+        return true;
+    }
+    if ($role === 'project_owner') {
+        return $targetUserId === (int)$user['id'];
+    }
+    if ($role === 'analyst') {
+        $stmt = $pdo->prepare(
+            'SELECT id FROM funding_requests
+             WHERE user_id = ? AND (assigned_analyst_id = ? OR assigned_analyst_id IS NULL)
+             LIMIT 1'
+        );
+        $stmt->execute([$targetUserId, (int)$user['id']]);
+        return (bool)$stmt->fetchColumn();
+    }
+    if ($role === 'entity_rep' && !empty($user['financing_entity_id'])) {
+        $stmt = $pdo->prepare(
+            'SELECT id FROM funding_requests
+             WHERE user_id = ? AND financing_entity_id = ?
+             LIMIT 1'
+        );
+        $stmt->execute([$targetUserId, (int)$user['financing_entity_id']]);
+        return (bool)$stmt->fetchColumn();
+    }
+    return false;
 }
 
 /**

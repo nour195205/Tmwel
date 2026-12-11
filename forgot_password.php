@@ -16,60 +16,102 @@ $csrf = get_csrf_token();
 $error = null;
 $success = null;
 $devResetLink = null;
-$token = clean_string($_GET['token'] ?? ($_POST['token'] ?? ''), 128);
+
+// نقل رمز الاستعادة من رابط GET إلى الجلسة فورًا وإعادة التوجيه لإخفائه من سجل المتصفح وترويسة Referer
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && !empty($_GET['token'])) {
+    $urlToken = clean_string((string)$_GET['token'], 128);
+    if ($urlToken !== '') {
+        $_SESSION['pending_reset_token'] = $urlToken;
+    }
+    header('Location: forgot_password.php');
+    exit;
+}
+
+$token = clean_string((string)($_SESSION['pending_reset_token'] ?? ($_POST['token'] ?? '')), 128);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verify_csrf_token($_POST['csrf_token'] ?? null)) {
         $error = 'انتهت صلاحية الجلسة، يرجى تحديث الصفحة.';
     } else {
-        try {
-            $pdo = get_db();
-            if ($token !== '') {
-                $newPass = (string)($_POST['new_password'] ?? '');
-                $confirm = (string)($_POST['confirm_password'] ?? '');
-                if (mb_strlen($newPass) < 6) {
-                    $error = 'كلمة المرور يجب أن لا تقل عن 6 أحرف.';
-                } elseif ($newPass !== $confirm) {
-                    $error = 'كلمتا المرور غير متطابقتين.';
-                } else {
-                    $tokenHash = hash('sha256', $token);
-                    $stmt = $pdo->prepare(
-                        'SELECT * FROM password_resets WHERE token_hash = ? AND used_at IS NULL AND expires_at > NOW() LIMIT 1'
-                    );
-                    $stmt->execute([$tokenHash]);
-                    $reset = $stmt->fetch();
-                    if (!$reset) {
-                        $error = 'رابط إعادة التعيين غير صالح أو منتهي الصلاحية.';
+        $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+        if (!check_rate_limit('forgot_ip', $ip, 10, 900)) {
+            http_response_code(429);
+            $error = 'تم تجاوز الحد المسموح لمحاولات استعادة كلمة المرور. يرجى المحاولة بعد 15 دقيقة.';
+        } else {
+            try {
+                $pdo = get_db();
+                if ($token !== '') {
+                    $newPass = (string)($_POST['new_password'] ?? '');
+                    $confirm = (string)($_POST['confirm_password'] ?? '');
+                    $passError = validate_strong_password($newPass);
+                    if ($passError !== null) {
+                        $error = $passError;
+                    } elseif ($newPass !== $confirm) {
+                        $error = 'كلمتا المرور غير متطابقتين.';
                     } else {
-                        $hash = password_hash($newPass, PASSWORD_DEFAULT);
-                        $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$hash, (int)$reset['user_id']]);
-                        $pdo->prepare('UPDATE password_resets SET used_at = NOW() WHERE id = ?')->execute([(int)$reset['id']]);
-                        log_activity($pdo, (int)$reset['user_id'], 'إعادة_تعيين_كلمة_المرور', 'users', (int)$reset['user_id'], 'إعادة تعيين كلمة المرور عبر رمز الاستعادة');
-                        $success = 'تم تحديث كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.';
-                        $token = '';
+                        $tokenHash = hash('sha256', $token);
+                        $stmt = $pdo->prepare(
+                            'SELECT * FROM password_resets WHERE token_hash = ? AND used_at IS NULL AND expires_at > NOW() LIMIT 1'
+                        );
+                        $stmt->execute([$tokenHash]);
+                        $reset = $stmt->fetch();
+                        if (!$reset) {
+                            unset($_SESSION['pending_reset_token']);
+                            $token = '';
+                            $error = 'رابط إعادة التعيين غير صالح أو منتهي الصلاحية.';
+                        } else {
+                            $pdo->beginTransaction();
+                            try {
+                                $hash = password_hash($newPass, PASSWORD_DEFAULT);
+                                $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([$hash, (int)$reset['user_id']]);
+                                // إبطال جميع رموز الاستعادة السابقة لنفس المستخدم
+                                $pdo->prepare('UPDATE password_resets SET used_at = NOW() WHERE user_id = ? AND used_at IS NULL')->execute([(int)$reset['user_id']]);
+                                $pdo->commit();
+                            } catch (Throwable $txErr) {
+                                $pdo->rollBack();
+                                throw $txErr;
+                            }
+                            unset($_SESSION['pending_reset_token']);
+                            session_regenerate_id(true);
+                            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+                            $csrf = $_SESSION['csrf_token'];
+                            log_activity($pdo, (int)$reset['user_id'], 'إعادة_تعيين_كلمة_المرور', 'users', (int)$reset['user_id'], 'إعادة تعيين كلمة المرور عبر رمز الاستعادة');
+                            $success = 'تم تحديث كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.';
+                            $token = '';
+                        }
                     }
-                }
-            } else {
-                $email = mb_strtolower(clean_string($_POST['email'] ?? '', 180), 'UTF-8');
-                if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                    $error = 'يرجى إدخال بريد إلكتروني صحيح.';
                 } else {
-                    $stmt = $pdo->prepare("SELECT id, full_name FROM users WHERE email = ? AND status = 'active' LIMIT 1");
-                    $stmt->execute([$email]);
-                    $u = $stmt->fetch();
-                    if ($u) {
-                        $rawToken = bin2hex(random_bytes(24));
-                        $tokenHash = hash('sha256', $rawToken);
-                        $expires = date('Y-m-d H:i:s', time() + 900);
-                        $pdo->prepare('INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)')
-                            ->execute([(int)$u['id'], $tokenHash, $expires]);
-                        $devResetLink = 'forgot_password.php?token=' . urlencode($rawToken);
+                    $email = mb_strtolower(clean_string($_POST['email'] ?? '', 180), 'UTF-8');
+                    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                        $error = 'يرجى إدخال بريد إلكتروني صحيح.';
+                    } elseif (!check_rate_limit('forgot_email', $email, 5, 900)) {
+                        http_response_code(429);
+                        $error = 'تم تجاوز الحد المسموح لطلبات استعادة كلمة المرور لهذا البريد. يرجى المحاولة لاحقًا.';
+                    } else {
+                        $stmt = $pdo->prepare("SELECT id, full_name FROM users WHERE email = ? AND status = 'active' LIMIT 1");
+                        $stmt->execute([$email]);
+                        $u = $stmt->fetch();
+                        if ($u) {
+                            // إبطال الرموز القديمة قبل إصدار رمز جديد
+                            $pdo->prepare('UPDATE password_resets SET used_at = NOW() WHERE user_id = ? AND used_at IS NULL')
+                                ->execute([(int)$u['id']]);
+                            $rawToken = bin2hex(random_bytes(32));
+                            $tokenHash = hash('sha256', $rawToken);
+                            $expires = date('Y-m-d H:i:s', time() + 900);
+                            $pdo->prepare('INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)')
+                                ->execute([(int)$u['id'], $tokenHash, $expires]);
+                            // لا يُعرض رابط الاستعادة أبدًا في الإنتاج؛ فقط في بيئة التطوير المحلية الصريحة من localhost
+                            $isLocalhost = in_array($ip, ['127.0.0.1', '::1'], true);
+                            if (APP_ENV === 'local' && APP_DEMO_MODE && $isLocalhost) {
+                                $devResetLink = 'forgot_password.php?token=' . urlencode($rawToken);
+                            }
+                        }
+                        $success = 'إذا كان البريد الإلكتروني مسجلًا ونشطًا، فسيتم إرسال تعليمات إعادة التعيين إليه (صالح لمدة 15 دقيقة).';
                     }
-                    $success = 'إذا كان البريد الإلكتروني مسجلًا ونشطًا، فقد تم إنشاء رابط إعادة التعيين (صالح لمدة 15 دقيقة).';
                 }
+            } catch (PDOException $e) {
+                $error = 'تعذر تنفيذ الطلب؛ تأكد من تهيئة قاعدة البيانات.';
             }
-        } catch (PDOException $e) {
-            $error = 'تعذر تنفيذ الطلب؛ تأكد من تهيئة قاعدة البيانات.';
         }
     }
 }
@@ -79,6 +121,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
     <title>استعادة كلمة المرور | <?= e(APP_SHORT_NAME) ?></title>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="assets/css/app.css">
@@ -109,14 +152,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php if ($token !== ''): ?>
             <form method="post" style="display:flex;flex-direction:column;gap:14px;">
                 <input type="hidden" name="csrf_token" value="<?= e($csrf) ?>">
-                <input type="hidden" name="token" value="<?= e($token) ?>">
                 <div class="form-group">
-                    <label class="form-label">كلمة المرور الجديدة (6 أحرف فأكثر) *</label>
-                    <input type="password" name="new_password" class="form-control" required minlength="6">
+                    <label class="form-label">كلمة المرور الجديدة (8 أحرف فأكثر بأحرف وأرقام) *</label>
+                    <input type="password" name="new_password" class="form-control" required minlength="8">
                 </div>
                 <div class="form-group">
                     <label class="form-label">تأكيد كلمة المرور الجديدة *</label>
-                    <input type="password" name="confirm_password" class="form-control" required minlength="6">
+                    <input type="password" name="confirm_password" class="form-control" required minlength="8">
                 </div>
                 <button type="submit" class="btn btn-primary">حفظ كلمة المرور الجديدة</button>
             </form>

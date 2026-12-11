@@ -13,6 +13,163 @@ function e(?string $value): string
     return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
+/**
+ * تحييد خلايا CSV لمنع ثغرة CSV/Excel Formula Injection
+ */
+function sanitize_csv_cell($value): string
+{
+    $str = (string)$value;
+    if ($str !== '' && preg_match('/^[\s]*[=+\-@\t\r]/', $str)) {
+        return "'" . $str;
+    }
+    return $str;
+}
+
+/**
+ * التحقق من قوة كلمة المرور (8 أحرف فأكثر مع حرف ورقم)
+ */
+function validate_strong_password(string $password): ?string
+{
+    if (mb_strlen($password, 'UTF-8') < 8) {
+        return 'كلمة المرور يجب أن لا تقل عن 8 أحرف.';
+    }
+    if (!preg_match('/[A-Za-z\p{Arabic}]/u', $password) || !preg_match('/\d/', $password)) {
+        return 'كلمة المرور يجب أن تحتوي على أحرف وأرقام على الأقل.';
+    }
+    return null;
+}
+
+/**
+ * تحديد معدل الطلبات (Rate Limiting) لحماية نقاط المصادقة والنماذج العامة
+ */
+function check_rate_limit(string $bucket, string $identifier, int $maxAttempts, int $windowSeconds): bool
+{
+    // استخدام مجلد داخل UPLOAD_BASE_DIR لتجنب قيود open_basedir على الاستضافات المشتركة
+    $preferredDir = defined('UPLOAD_BASE_DIR')
+        ? UPLOAD_BASE_DIR . DIRECTORY_SEPARATOR . '.ratelimit'
+        : sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'tamweel_ratelimit';
+
+    $dir = $preferredDir;
+    if (!@is_dir($dir)) {
+        @mkdir($dir, 0750, true);
+    }
+    if (!@is_dir($dir) || !@is_writable($dir)) {
+        $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'tamweel_ratelimit';
+        if (!@is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+    }
+    $key = hash('sha256', $bucket . '|' . $identifier);
+    $file = $dir . DIRECTORY_SEPARATOR . $key . '.json';
+    $now = time();
+
+    $fp = @fopen($file, 'c+');
+    if (!$fp) {
+        return true;
+    }
+    try {
+        if (!flock($fp, LOCK_EX)) {
+            return true;
+        }
+        $raw = stream_get_contents($fp);
+        $timestamps = is_string($raw) && $raw !== '' ? json_decode($raw, true) : [];
+        if (!is_array($timestamps)) {
+            $timestamps = [];
+        }
+        $cutoff = $now - $windowSeconds;
+        $timestamps = array_values(array_filter($timestamps, static fn($t): bool => is_int($t) && $t > $cutoff));
+
+        if (count($timestamps) >= $maxAttempts) {
+            flock($fp, LOCK_UN);
+            return false;
+        }
+
+        $timestamps[] = $now;
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, json_encode($timestamps));
+        fflush($fp);
+        flock($fp, LOCK_UN);
+        return true;
+    } finally {
+        fclose($fp);
+    }
+}
+
+/**
+ * التحقق الصارم من محتوى الملفات المرفوعة عبر البصمة الثنائية (Magic Bytes) وfinfo
+ */
+function validate_upload_binary(string $binary, string $ext): ?string
+{
+    $ext = strtolower($ext);
+    $allowedMap = [
+        'pdf'  => 'application/pdf',
+        'png'  => 'image/png',
+        'jpg'  => 'image/jpeg',
+        'jpeg' => 'image/jpeg',
+        'webp' => 'image/webp',
+    ];
+    if (!isset($allowedMap[$ext])) {
+        return null;
+    }
+
+    // فحص Magic Bytes الصارم
+    $sigOk = match ($ext) {
+        'pdf'         => str_starts_with($binary, '%PDF-'),
+        'png'         => str_starts_with($binary, "\x89PNG\r\n\x1a\n"),
+        'jpg', 'jpeg' => str_starts_with($binary, "\xFF\xD8\xFF"),
+        'webp'        => strlen($binary) >= 12 && substr($binary, 0, 4) === 'RIFF' && substr($binary, 8, 4) === 'WEBP',
+        default       => false,
+    };
+    if (!$sigOk) {
+        return null;
+    }
+
+    // التحقق الإضافي عبر finfo إن كان متاحًا
+    if (class_exists('finfo')) {
+        $finfo = new finfo(FILEINFO_MIME_TYPE);
+        $detected = (string)$finfo->buffer($binary);
+        if ($detected !== '' && $detected !== $allowedMap[$ext]) {
+            return null;
+        }
+    }
+
+    return $allowedMap[$ext];
+}
+
+/**
+ * التأكد من أن المسار المحلول يقع داخل المجلد المسموح فقط (حماية من Path Traversal)
+ */
+function resolve_safe_upload_path(string $baseDir, string $storedName): ?string
+{
+    $realBase = realpath($baseDir);
+    if ($realBase === false) {
+        return null;
+    }
+    $candidate = $realBase . DIRECTORY_SEPARATOR . basename($storedName);
+    $realFile = realpath($candidate);
+    if ($realFile === false || !is_file($realFile)) {
+        return null;
+    }
+    if (!str_starts_with($realFile, $realBase . DIRECTORY_SEPARATOR)) {
+        return null;
+    }
+    return $realFile;
+}
+
+/**
+ * إرسال ترويسات تنزيل ملف آمنة تمنع MIME Sniffing والتنفيذ داخل المتصفح
+ */
+function send_secure_download_headers(string $mimeType, string $downloadName, int $fileSize): void
+{
+    header('X-Content-Type-Options: nosniff');
+    header("Content-Security-Policy: default-src 'none'; sandbox");
+    header('Cache-Control: private, no-store, no-cache, must-revalidate');
+    header('Content-Type: ' . $mimeType);
+    header('Content-Disposition: attachment; filename="' . rawurlencode($downloadName) . '"');
+    header('Content-Length: ' . $fileSize);
+}
+
 function json_response(array $data, int $statusCode = 200): void
 {
     http_response_code($statusCode);
@@ -223,6 +380,8 @@ function calculate_amortization_schedule(float $principal, float $annualRatePerc
     if ($principal <= 0 || $months <= 0) {
         return [];
     }
+    $months = min(360, $months);
+    $annualRatePercent = max(0.0, min(100.0, $annualRatePercent));
     $monthlyRate = $annualRatePercent > 0 ? ($annualRatePercent / 1200.0) : 0.0;
     if ($monthlyRate > 0) {
         $factor = pow(1 + $monthlyRate, $months);

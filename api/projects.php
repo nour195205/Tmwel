@@ -185,8 +185,22 @@ if ($method === 'DELETE') {
         json_response(['success' => false, 'message' => 'غير مصرح لك بحذف مشروع لا تملكه.'], 403);
     }
 
-    $del = $pdo->prepare('DELETE FROM projects WHERE id = ?');
-    $del->execute([$id]);
+    // منع حذف أي مشروع مرتبط بطلبات أو عقود تمويل حفاظًا على السجلات المالية والأقساط
+    $reqChk = $pdo->prepare('SELECT COUNT(*) FROM funding_requests WHERE project_id = ?');
+    $reqChk->execute([$id]);
+    if ((int)$reqChk->fetchColumn() > 0) {
+        json_response([
+            'success' => false,
+            'message' => 'لا يمكن حذف مشروع مرتبط بطلبات أو عقود تمويل حفاظًا على السجلات المالية وجدول الأقساط؛ يمكنك أرشفة المشروع بدلًا من حذفه.',
+        ], 409);
+    }
+
+    try {
+        $del = $pdo->prepare('DELETE FROM projects WHERE id = ?');
+        $del->execute([$id]);
+    } catch (PDOException $e) {
+        json_response(['success' => false, 'message' => 'تعذر حذف المشروع لارتباطه بسجلات مالية قائمة.'], 409);
+    }
 
     log_activity($pdo, (int)$user['id'], 'حذف_مشروع', 'projects', $id, "حذف المشروع: {$existing['name']}");
     json_response(['success' => true, 'message' => 'تم حذف المشروع بنجاح.']);

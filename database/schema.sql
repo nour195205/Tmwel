@@ -18,7 +18,7 @@ USE `tamweel_analytics`;
 CREATE TABLE IF NOT EXISTS `financing_entities` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `name` VARCHAR(180) NOT NULL,
-    `entity_type` VARCHAR(100) NOT NULL DEFAULT 'بنك / مؤسسة تمويل',
+    `entity_type` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',
     `contact_person` VARCHAR(150) NOT NULL,
     `email` VARCHAR(180) NOT NULL,
     `phone` VARCHAR(40) NOT NULL,
@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS `funding_requests` (
     INDEX `idx_fr_date` (`request_date`),
     CONSTRAINT `fk_fr_project`
         FOREIGN KEY (`project_id`) REFERENCES `projects` (`id`)
-        ON DELETE CASCADE ON UPDATE CASCADE,
+        ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT `fk_fr_user`
         FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
         ON DELETE RESTRICT ON UPDATE CASCADE,
@@ -216,7 +216,7 @@ CREATE TABLE IF NOT EXISTS `financing_decisions` (
     INDEX `idx_fd_decision` (`decision`),
     CONSTRAINT `fk_fd_request`
         FOREIGN KEY (`funding_request_id`) REFERENCES `funding_requests` (`id`)
-        ON DELETE CASCADE ON UPDATE CASCADE,
+        ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT `fk_fd_rep`
         FOREIGN KEY (`entity_rep_id`) REFERENCES `users` (`id`)
         ON DELETE RESTRICT ON UPDATE CASCADE,
@@ -385,13 +385,13 @@ CREATE TABLE IF NOT EXISTS `customer_kyc` (
 CREATE TABLE IF NOT EXISTS `project_legal_docs` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `project_id` INT UNSIGNED NOT NULL,
-    `legal_form` VARCHAR(120) NOT NULL DEFAULT 'منشأة فردية',
+    `legal_form` VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',
     `commercial_register_no` VARCHAR(80) NOT NULL,
     `commercial_register_expiry` DATE DEFAULT NULL,
     `tax_card_no` VARCHAR(80) NOT NULL,
     `license_no` VARCHAR(80) DEFAULT NULL,
     `premise_type` ENUM('owned', 'leased') NOT NULL DEFAULT 'leased',
-    `guarantee_type` VARCHAR(140) NOT NULL DEFAULT 'كشف حساب بنكي وتدفقات نقدية',
+    `guarantee_type` VARCHAR(140) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',
     `guarantee_details` VARCHAR(255) DEFAULT NULL,
     `cr_document_file` VARCHAR(255) DEFAULT NULL,
     `tax_document_file` VARCHAR(255) DEFAULT NULL,
@@ -440,7 +440,7 @@ CREATE TABLE IF NOT EXISTS `loan_repayments` (
     INDEX `idx_rep_status` (`status`),
     CONSTRAINT `fk_rep_request`
         FOREIGN KEY (`funding_request_id`) REFERENCES `funding_requests` (`id`)
-        ON DELETE CASCADE ON UPDATE CASCADE,
+        ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT `fk_rep_user`
         FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`)
         ON DELETE SET NULL ON UPDATE CASCADE

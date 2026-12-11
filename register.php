@@ -27,10 +27,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $password = (string)($_POST['password'] ?? '');
         $confirm = (string)($_POST['confirm_password'] ?? '');
 
-        if ($fullName === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || $phone === '') {
+        $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+        $passError = validate_strong_password($password);
+
+        if (!check_rate_limit('register_ip', $ip, 5, 900)) {
+            http_response_code(429);
+            $error = 'تم تجاوز الحد المسموح لإنشاء الحسابات مؤقتًا. يرجى المحاولة لاحقًا.';
+        } elseif ($fullName === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || $phone === '') {
             $error = 'يرجى إدخال الاسم الكامل والبريد الإلكتروني الصحيح ورقم الهاتف.';
-        } elseif (mb_strlen($password) < 6) {
-            $error = 'كلمة المرور يجب أن لا تقل عن 6 أحرف.';
+        } elseif ($passError !== null) {
+            $error = $passError;
         } elseif ($password !== $confirm) {
             $error = 'كلمتا المرور غير متطابقتين.';
         } else {
@@ -107,12 +113,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <input class="form-control" type="text" name="national_id" value="<?= e($_POST['national_id'] ?? '') ?>">
             </div>
             <div class="form-group">
-                <label class="form-label">كلمة المرور *</label>
-                <input class="form-control" type="password" name="password" required minlength="6">
+                <label class="form-label">كلمة المرور (8 أحرف فأكثر بأحرف وأرقام) *</label>
+                <input class="form-control" type="password" name="password" required minlength="8">
             </div>
             <div class="form-group">
                 <label class="form-label">تأكيد كلمة المرور *</label>
-                <input class="form-control" type="password" name="confirm_password" required minlength="6">
+                <input class="form-control" type="password" name="confirm_password" required minlength="8">
             </div>
             <div class="form-group full">
                 <button type="submit" class="btn btn-primary" style="width:100%;padding:12px;">إنشاء الحساب والدخول للنظام</button>

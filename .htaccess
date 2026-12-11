@@ -1,0 +1,26 @@
+# إعدادات الأمان والتوجيه المتوافقة مع Apache و InfinityFree
+DirectoryIndex index.php
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(uploads|database|config|includes|deploy|\.git|\.vscode)(/|$) - [F,L]
+    RewriteRule ^(server\.js|start-server\.bat|Dockerfile|\.dockerignore|router\.php|setup\.php)$ - [F,L]
+</IfModule>
+
+<FilesMatch "\.(sql|md|json|bat|log|env|gitignore|dockerignore|zip)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_headers.c>
+    Header always set X-Frame-Options "DENY"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "no-referrer"
+    Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+</IfModule>

@@ -157,15 +157,23 @@ if ($method === 'POST') {
         json_response(['success' => false, 'message' => 'لا يمكنك تقديم طلب تمويل لمشروع لا تملكه.'], 403);
     }
 
-    // التحقق الإلزامي من اكتمال ملف العميل (KYC) ومستندات إثبات الدخل ورأس المال والسجل الضريبي لضمان السداد
+    // التحقق الإلزامي من اكتمال واعتماد ملف العميل (KYC) ومستندات إثبات الدخل ورأس المال والسجل الضريبي لضمان السداد
     if ($role === 'project_owner') {
-        $kycChk = $pdo->prepare('SELECT legal_consent FROM customer_kyc WHERE user_id = ? LIMIT 1');
+        $kycChk = $pdo->prepare('SELECT legal_consent, verification_status FROM customer_kyc WHERE user_id = ? LIMIT 1');
         $kycChk->execute([(int)$user['id']]);
         $kycRow = $kycChk->fetch();
         if (!$kycRow || (int)$kycRow['legal_consent'] !== 1) {
             json_response([
                 'success' => false,
                 'message' => 'يجب استكمال بيانات الهوية والحساب البنكي والموافقة القانونية في صفحة "الملف القانوني والبنكي" قبل تقديم طلب التمويل.',
+            ], 422);
+        }
+        if ($kycRow['verification_status'] !== 'verified') {
+            json_response([
+                'success' => false,
+                'message' => $kycRow['verification_status'] === 'rejected'
+                    ? 'تم رفض ملف التحقق الشخصي والبنكي (KYC)؛ يرجى تصحيح المستندات وإعادة إرسالها للمراجعة.'
+                    : 'يجب اعتماد ملف التحقق الشخصي والبنكي (KYC) من قِبل الإدارة أو المحلل قبل تقديم طلب التمويل.',
             ], 422);
         }
 
@@ -181,6 +189,14 @@ if ($method === 'POST') {
             json_response([
                 'success' => false,
                 'message' => 'لا يمكن تقديم طلب التمويل قبل إرفاق مستندات ضمان السداد للمشروع في صفحة "الملف القانوني والبنكي": ' . implode('، ', $missing) . '.',
+            ], 422);
+        }
+        if ($kybRow['verification_status'] !== 'verified') {
+            json_response([
+                'success' => false,
+                'message' => $kybRow['verification_status'] === 'rejected'
+                    ? 'تم رفض المستندات القانونية للمشروع (KYB)؛ يرجى تصحيحها وإعادة إرسالها للمراجعة.'
+                    : 'يجب اعتماد المستندات القانونية للمشروع (KYB) قبل تقديم طلب التمويل.',
             ], 422);
         }
     }
@@ -255,8 +271,8 @@ if ($method === 'PUT') {
     if ($role === 'analyst') {
         // المحلل يمكنه استلام الطلب أو تحويل حالته إلى قيد الدراسة
         $newStatus = ($input['status'] ?? 'under_study') === 'under_study' ? 'under_study' : $existing['status'];
-        if (in_array($existing['status'], ['approved', 'rejected', 'cancelled'], true)) {
-            json_response(['success' => false, 'message' => 'لا يمكن تغيير حالة طلب تم البت فيه نهائيًا.'], 422);
+        if (in_array($existing['status'], ['approved', 'conditional', 'rejected', 'cancelled'], true)) {
+            json_response(['success' => false, 'message' => 'لا يمكن تغيير حالة طلب تم البت فيه نهائيًا أو إلغاؤه.'], 422);
         }
         $upd = $pdo->prepare('UPDATE funding_requests SET assigned_analyst_id = ?, status = ? WHERE id = ?');
         $upd->execute([(int)$user['id'], $newStatus, $id]);
@@ -334,7 +350,20 @@ if ($method === 'DELETE') {
         json_response(['success' => false, 'message' => 'يمكن حذف الطلب فقط إذا كان جديدًا أو ملغى.'], 422);
     }
 
-    $pdo->prepare('DELETE FROM funding_requests WHERE id = ?')->execute([$id]);
+    // منع حذف أي طلب تمويل صدر له قرار رسمي أو أقساط سداد حفاظًا على السجلات المالية
+    $decChk = $pdo->prepare('SELECT COUNT(*) FROM financing_decisions WHERE funding_request_id = ?');
+    $decChk->execute([$id]);
+    $repChk = $pdo->prepare('SELECT COUNT(*) FROM loan_repayments WHERE funding_request_id = ?');
+    $repChk->execute([$id]);
+    if ((int)$decChk->fetchColumn() > 0 || (int)$repChk->fetchColumn() > 0) {
+        json_response(['success' => false, 'message' => 'لا يمكن حذف طلب تمويل مرتبط بقرار رسمي أو جدول أقساط سداد.'], 409);
+    }
+
+    try {
+        $pdo->prepare('DELETE FROM funding_requests WHERE id = ?')->execute([$id]);
+    } catch (PDOException $e) {
+        json_response(['success' => false, 'message' => 'تعذر حذف طلب التمويل لارتباطه بسجلات مالية قائمة.'], 409);
+    }
     log_activity($pdo, (int)$user['id'], 'حذف_طلب_تمويل', 'funding_requests', $id, "حذف الطلب {$existing['request_code']}");
     json_response(['success' => true, 'message' => 'تم حذف طلب التمويل بنجاح.']);
 }
